@@ -511,10 +511,45 @@ struct RunContext<'a> {
 #[derive(Clone)]
 pub struct Supervisor {
     pub restart: watch::Receiver<u64>,
+    /// Start at an interrupted step instead of the first one.
+    pub resume: Option<Resume>,
+    /// Told where the run stands before every step.
+    pub checkpoint: Option<OnCheckpoint>,
+}
+
+/// Called with where the run stands before every step.
+pub type OnCheckpoint = std::rc::Rc<dyn Fn(&Checkpoint)>;
+
+/// Where a run stands between steps: enough to start the workflow again at
+/// `step` without running the finished steps again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Checkpoint {
+    /// The step that runs now (or runs next).
+    pub step: String,
+    /// Steps started before it; a resumed step keeps its number.
+    pub count: usize,
+    /// Loop counters of `until` steps.
+    pub loops: HashMap<String, usize>,
+    /// Finished steps in order: `{prev.output}` and `{<id>.output}` come
+    /// from here.
+    pub history: Vec<StepRecord>,
+}
+
+/// A run continued after a server restart.
+#[derive(Clone, Debug)]
+pub struct Resume {
+    pub checkpoint: Checkpoint,
+    /// Wait for the restart signal (the owner's "restart the step") before
+    /// the step runs.
+    pub hold: bool,
 }
 
 /// Added to the prompt of a step that is run again after a hang.
 const HUNG_NOTE: &str = "Предыдущая сессия на этом шаге зависла и была закрыта. Файлы в папке запуска сохранились: посмотри, что уже сделано, и продолжи с этого места, не начинай с нуля. Не повторяй действия, которые уже были выполнены (отправка, публикация, push).";
+
+/// Added to the prompt of a step continued after a restart of the server.
+pub const RESTART_NOTE: &str = "Предыдущая сессия на этом шаге оборвалась: сервер перезапустился. Файлы в папке запуска сохранились: посмотри, что уже сделано, и продолжи с этого места, не начинай с нуля. Не повторяй действия, которые уже были выполнены (отправка, публикация, push).";
 
 struct StepOutcome {
     output: String,
@@ -522,7 +557,7 @@ struct StepOutcome {
 }
 
 /// One executed step, kept so a stopped run can say what it did.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepRecord {
     pub step: String,
     pub agent: AgentId,
@@ -714,15 +749,20 @@ async fn run_step(
     outputs: &HashMap<String, (String, AgentId)>,
     previous: Option<&(String, AgentId)>,
     stop: &mut watch::Receiver<bool>,
+    note: Option<&str>,
 ) -> Result<StepOutcome> {
     let agent = kind(&step.agent);
-    let (prompt, from) = render(
+    let (mut prompt, from) = render(
         &step.prompt,
         context.task,
         outputs,
         previous,
         &context.spec.bindings,
     )?;
+    if let Some(note) = note {
+        prompt.push_str("\n\n");
+        prompt.push_str(note);
+    }
     if step.mode == StepMode::Prompt
         && let Some(from) = from
     {
@@ -862,6 +902,26 @@ async fn prompt_turn(
     Ok(output)
 }
 
+/// A resumed step that may not run by itself waits for the owner's "restart
+/// the step" (a change of the restart counter) or a stop.
+async fn wait_for_owner(context: &RunContext<'_>, stop: &mut watch::Receiver<bool>) -> Result<()> {
+    let Some(supervisor) = context.supervisor else {
+        return Ok(());
+    };
+    // Not marked unchanged: a decision that came before this point counts.
+    let mut restart = supervisor.restart.clone();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => bail!("stopped"),
+        changed = restart.changed() => {
+            if changed.is_err() {
+                bail!("stopped");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn execute_steps(
     context: &RunContext<'_>,
     stop: &mut watch::Receiver<bool>,
@@ -881,6 +941,34 @@ async fn execute_steps(
     let mut loops = HashMap::new();
     let mut index = 0;
     let mut count = 0;
+    // A resumed run starts at the interrupted step; what the finished steps
+    // said comes from the checkpoint, they are not run again.
+    let mut resumed = None;
+    if let Some(resume) = context.supervisor.and_then(|s| s.resume.as_ref()) {
+        let checkpoint = &resume.checkpoint;
+        index = context
+            .spec
+            .step
+            .iter()
+            .position(|step| step.id == checkpoint.step)
+            .with_context(|| {
+                format!(
+                    "step {} of the interrupted run is not in the workflow",
+                    checkpoint.step
+                )
+            })?;
+        count = checkpoint.count;
+        loops = checkpoint.loops.clone();
+        for record in &checkpoint.history {
+            outputs.insert(
+                record.step.clone(),
+                (record.output.clone(), record.agent.clone()),
+            );
+            previous = Some((record.output.clone(), record.agent.clone()));
+        }
+        history.extend(checkpoint.history.iter().cloned());
+        resumed = Some(resume.hold);
+    }
     loop {
         if *stop.borrow() {
             bail!("stopped");
@@ -888,9 +976,26 @@ async fn execute_steps(
         if count >= context.spec.max_steps {
             bail!("max_steps exceeded");
         }
-        count += 1;
         let step = &context.spec.step[index];
-        let outcome = run_step(context, step, &outputs, previous.as_ref(), stop).await?;
+        if let Some(save) = context.supervisor.and_then(|s| s.checkpoint.as_ref()) {
+            save(&Checkpoint {
+                step: step.id.clone(),
+                count,
+                loops: loops.clone(),
+                history: history.clone(),
+            });
+        }
+        let note = match resumed.take() {
+            Some(hold) => {
+                if hold {
+                    wait_for_owner(context, stop).await?;
+                }
+                Some(RESTART_NOTE)
+            }
+            None => None,
+        };
+        count += 1;
+        let outcome = run_step(context, step, &outputs, previous.as_ref(), stop, note).await?;
         let detail = outcome.output.chars().take(200).collect::<String>();
         previous = Some((outcome.output.clone(), outcome.agent.clone()));
         history.push(StepRecord {
@@ -2060,6 +2165,8 @@ prompt='{task}'")
                             "id",
                             stop,
                             Some(Supervisor {
+                                checkpoint: None,
+                                resume: None,
                                 restart: restart_rx,
                             }),
                         )
@@ -2127,6 +2234,8 @@ prompt='{task}'",
                     "id",
                     stop,
                     Some(Supervisor {
+                        checkpoint: None,
+                        resume: None,
                         restart: restart_rx,
                     }),
                 )
@@ -2139,6 +2248,140 @@ prompt='{task}'",
                 );
                 actor.shutdown().await;
                 task.await.unwrap();
+            })
+            .await;
+    }
+
+    const THREE: &str = "name='n'
+[[step]]
+id='a'
+agent='main'
+prompt='first {task}'
+[[step]]
+id='b'
+agent='main'
+prompt='second after {a.output}'
+[[step]]
+id='c'
+agent='main'
+prompt='third after {prev.output} and {a.output}'
+";
+
+    /// Runs THREE resumed at step `b` with `a` already done; returns the
+    /// result, the history, the prompts the agent got and every checkpoint.
+    async fn resumed_run(
+        hold: bool,
+        release: bool,
+    ) -> (
+        std::result::Result<(), String>,
+        Vec<StepRecord>,
+        Vec<String>,
+        Vec<Checkpoint>,
+    ) {
+        let hub = Hub::new();
+        let (actor, task, prompts) = fake(&hub, AgentId::from("main"), &["B", "C"], false);
+        let agents = HashMap::from([(AgentId::from("main"), actor.clone())]);
+        let spec = Spec::parse(THREE).unwrap();
+        let checkpoints = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = checkpoints.clone();
+        let (restart_tx, restart_rx) = watch::channel(0u64);
+        let (stop_tx, stop) = watch::channel(false);
+        let supervisor = Supervisor {
+            restart: restart_rx,
+            resume: Some(Resume {
+                checkpoint: Checkpoint {
+                    step: "b".into(),
+                    count: 1,
+                    loops: HashMap::new(),
+                    history: vec![StepRecord {
+                        step: "a".into(),
+                        agent: AgentId::from("main"),
+                        output: "A-OUT".into(),
+                    }],
+                },
+                hold,
+            }),
+            checkpoint: Some(std::rc::Rc::new(move |checkpoint: &Checkpoint| {
+                seen.borrow_mut().push(checkpoint.clone())
+            })),
+        };
+        let run = tokio::task::spawn_local({
+            let (hub, agents) = (hub.clone(), agents.clone());
+            async move {
+                execute_supervised(&hub, &agents, &spec, "T", "id", stop, Some(supervisor)).await
+            }
+        });
+        if hold {
+            // Held: nothing is asked of the agent until the owner decides.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert!(prompts.lock().unwrap().is_empty(), "the held step waits");
+            if release {
+                restart_tx.send_modify(|count| *count += 1);
+            } else {
+                let _ = stop_tx.send(true);
+            }
+        }
+        let (result, history) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("the resumed run ends")
+            .unwrap();
+        actor.shutdown().await;
+        task.await.unwrap();
+        let prompts = prompts.lock().unwrap().clone();
+        let checkpoints = checkpoints.borrow().clone();
+        drop(stop_tx);
+        (result, history, prompts, checkpoints)
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_starts_at_the_interrupted_step_with_earlier_outputs() {
+        LocalSet::new()
+            .run_until(async {
+                let (result, history, prompts, checkpoints) = resumed_run(false, false).await;
+                assert_eq!(result, Ok(()));
+                // Step a is not run again; its output fills the placeholders.
+                assert_eq!(prompts.len(), 2, "{prompts:?}");
+                assert!(
+                    prompts[0].starts_with("second after A-OUT"),
+                    "{}",
+                    prompts[0]
+                );
+                assert!(
+                    prompts[0].contains("сервер перезапустился"),
+                    "{}",
+                    prompts[0]
+                );
+                assert_eq!(prompts[1], "third after B and A-OUT");
+                let steps: Vec<_> = history.iter().map(|r| r.step.as_str()).collect();
+                assert_eq!(steps, ["a", "b", "c"]);
+                // The resumed step keeps its number; the next one counts on.
+                let at: Vec<_> = checkpoints
+                    .iter()
+                    .map(|c| (c.step.as_str(), c.count, c.history.len()))
+                    .collect();
+                assert_eq!(at, [("b", 1, 1), ("c", 2, 2)]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_held_resume_waits_for_the_owner() {
+        LocalSet::new()
+            .run_until(async {
+                let (result, _, prompts, _) = resumed_run(true, true).await;
+                assert_eq!(result, Ok(()));
+                assert_eq!(prompts.len(), 2);
+                let (result, _, prompts, checkpoints) = resumed_run(true, false).await;
+                assert_eq!(result, Err("stopped".into()));
+                assert!(prompts.is_empty());
+                assert_eq!(
+                    checkpoints.len(),
+                    1,
+                    "the checkpoint is written before waiting"
+                );
             })
             .await;
     }

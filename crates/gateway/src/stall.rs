@@ -172,6 +172,23 @@ impl Tracker {
     pub fn is_silent(&self) -> bool {
         self.reported
     }
+
+    /// The current step already did something outside.
+    pub fn external(&self) -> bool {
+        self.external
+    }
+
+    /// A run continued after a restart of the server waits for the owner
+    /// before `step`: it counts as reported silence, never restarted by
+    /// itself, with the outside actions the step had already done.
+    pub fn hold(&mut self, step: &str, external: bool, now_ms: u64) {
+        self.step = Some(step.to_owned());
+        self.external = external;
+        self.restarted.insert(step.to_owned());
+        self.last_ms = now_ms;
+        self.last = "прерван перезапуском сервера".into();
+        self.reported = true;
+    }
 }
 
 #[cfg(test)]
@@ -314,6 +331,22 @@ mod tests {
         );
         assert!(tracker.check(20_000, POLICY).is_some());
         assert!(!tracker.may_restart(), "the second hang goes to the owner");
+    }
+
+    #[test]
+    fn a_held_step_is_silent_at_once_and_never_restarts_by_itself() {
+        let mut tracker = Tracker::new(0);
+        tracker.hold("do", true, 5);
+        assert!(tracker.is_silent());
+        assert!(tracker.external());
+        assert!(!tracker.may_restart());
+        assert!(tracker.check(1_000_000, POLICY).is_none(), "reported once");
+        tracker.snooze(10, 10_000);
+        let again = tracker
+            .check(10_010, POLICY)
+            .expect("asks again after waiting");
+        assert!(again.external);
+        assert!(!tracker.may_restart());
     }
 
     #[test]

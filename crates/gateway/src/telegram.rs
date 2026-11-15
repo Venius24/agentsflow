@@ -910,8 +910,25 @@ impl Bridge {
                             agentsflow_events::WorkState::Running
                                 if work.silent_since_ms.is_some() =>
                             {
+                                let text = match &work.interrupted_step {
+                                    // Cut off by a restart of the server; waits before the step.
+                                    Some(step) => i18n::render(
+                                        lang,
+                                        "⏸ <b>{dept}</b>: «{title}» прерван перезапуском сервера на шаге {step}. Что делать с запуском?",
+                                        &[
+                                            ("dept", &dept),
+                                            ("title", &title),
+                                            ("step", &message_text(step, &self.config.token, 80)),
+                                        ],
+                                    ),
+                                    None => i18n::render(
+                                        lang,
+                                        "🔇 <b>{dept}</b>: «{title}» молчит. Что делать с запуском?",
+                                        &[("dept", &dept), ("title", &title)],
+                                    ),
+                                };
                                 self.send_buttons(chat,
-                                &i18n::render(lang, "🔇 <b>{dept}</b>: «{title}» молчит. Что делать с запуском?", &[("dept", &dept), ("title", &title)]),
+                                &text,
                                 json!({"inline_keyboard":[
                                     [{"text":tr(lang, "⏳ Подождать ещё"),"callback_data":format!("s:ta:{id}:sw")},
                                      {"text":tr(lang, "🔁 Перезапустить шаг"),"callback_data":format!("s:ta:{id}:sr")}],
@@ -3443,6 +3460,19 @@ mod tests {
             send(&mut bridge, task(running.clone())).is_none(),
             "it spoke again: nothing to say"
         );
+        // A run a restart of the server cut off waits with the same choices.
+        let held = WorkInfo {
+            silent_since_ms: Some(6),
+            interrupted_step: Some("review".into()),
+            ..running.clone()
+        };
+        let (text, buttons) = send(&mut bridge, task(held)).unwrap();
+        assert!(
+            text.contains("прерван перезапуском сервера на шаге review"),
+            "{text}"
+        );
+        assert!(buttons.contains("s:ta:t1:sr"), "{buttons}");
+        assert!(send(&mut bridge, task(running.clone())).is_none());
         let drafted = WorkInfo {
             state: WorkState::Review,
             comment_draft: Some("Итог: готово".into()),

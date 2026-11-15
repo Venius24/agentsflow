@@ -216,6 +216,10 @@ pub struct WorkInfo {
     /// current step. Cleared by the next event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent_since_ms: Option<u64>,
+    /// A restart of the server cut the run off at this step and it waits for
+    /// the owner before the step runs again (it is also marked silent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_step: Option<String>,
     /// The external event (CI failure, issue, comment) that created the task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventRef>,
