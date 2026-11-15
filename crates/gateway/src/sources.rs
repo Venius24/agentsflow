@@ -216,13 +216,15 @@ impl Gh for RealGh {
     fn run(&self, args: &[String]) -> Result<String> {
         let mut command = Command::new(&self.bin);
         command.args(args);
+        // Every `gh` call is a call to GitHub: through the proxy when one is set.
+        crate::proxy::apply_github(&mut command);
         let output = output_within(command, CALL_TIMEOUT)
             .with_context(|| format!("gh {}", args.first().map(String::as_str).unwrap_or("")))?;
         if !output.status.success() {
             bail!(
                 "gh {}: {}",
                 args.first().map(String::as_str).unwrap_or(""),
-                String::from_utf8_lossy(&output.stderr).trim()
+                crate::proxy::scrub(String::from_utf8_lossy(&output.stderr).trim())
             );
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

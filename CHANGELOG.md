@@ -8,6 +8,12 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 
 ## [Unreleased]
 
+### Added
+
+- Proxy for what the gateway sends out and starts: HTTP, HTTPS, SOCKS5 and Tor (`tor` is `socks5h://127.0.0.1:9050`). Set with `--proxy URL` (on `serve`, `flow`, `watch`, `doctor`, `claude`, `codex`), `AGENTSFLOW_PROXY` or `[proxy]` in `agentsflow.toml` (`url`, `telegram`, `github`, `agents`, `no_proxy`). It carries the bot's Telegram traffic and file transfers, the watcher's messages (not its local alive check), `gh` and the network `git` calls, and sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (with loopback) for Claude, Codex and ACP agents. A department can have its own `proxy = "..."` or `proxy = "off"` in `department.toml`.
+- The proxy address may hold a login and password, which are masked everywhere: log, errors, `/api/state`, `doctor`, Telegram and `Debug` output. `/api/state` has a `proxy` object, the page and the bot's "Team" screen show a proxy line, `home check` validates the settings, and `agentsflow doctor` reports the proxy, with `--live` whether its port accepts connections and whether Telegram answers through it.
+- A configured proxy that does not answer is never bypassed: the request fails and the log names the (masked) proxy. The gateway cannot make an agent CLI use a proxy, and many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; see the README.
+
 ## [0.1.0] - 2026-11-16
 
 ### Added

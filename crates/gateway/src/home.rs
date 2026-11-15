@@ -81,6 +81,8 @@ pub struct Config {
     /// `agentsflow watch`: the outside look at the gateway.
     #[serde(default)]
     pub watch: WatchConfig,
+    #[serde(default)]
+    pub proxy: crate::proxy::Config,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -91,6 +93,7 @@ impl Default for Config {
             prices: Prices::default(),
             utc_offset: default_offset(),
             watch: WatchConfig::default(),
+            proxy: crate::proxy::Config::default(),
         }
     }
 }
@@ -203,6 +206,7 @@ impl Config {
         if !(1..=20).contains(&config.watch.misses) {
             bail!("watch.misses must be 1..=20");
         }
+        config.proxy.validate()?;
         for (model, price) in &config.prices.codex {
             let values = [Some(price.input), price.cached_input, Some(price.output)];
             if values
@@ -520,6 +524,32 @@ pub fn print_check(home: &Home) {
         home.root.display(),
         home.config.max_parallel_runs
     );
+    if let Some(url) = home
+        .config
+        .proxy
+        .url
+        .as_deref()
+        .filter(|url| *url != crate::proxy::OFF)
+    {
+        let config = &home.config.proxy;
+        let on = |flag: bool| if flag { "да" } else { "нет" };
+        println!(
+            "прокси: {} · Telegram: {} · GitHub: {} · агенты: {}",
+            crate::proxy::masked(url),
+            on(config.telegram),
+            on(config.github),
+            on(config.agents)
+        );
+    }
+    for dept in home.departments.values() {
+        match &dept.proxy {
+            Some(crate::proxy::Override::Off) => println!("прокси отдела {}: выключен", dept.id),
+            Some(crate::proxy::Override::Url(url)) => {
+                println!("прокси отдела {}: {}", dept.id, crate::proxy::masked(url))
+            }
+            None => {}
+        }
+    }
     println!("отдел\tагенты\tлимит задачи\tлимит месяца\tпараллельно");
     for dept in home.departments.values() {
         let agents = dept
@@ -591,6 +621,15 @@ utc_offset = "+00:00"
 kind = "claude"
 model = "claude-sonnet-5-5"
 effort = "medium"
+
+# Прокси для Telegram, для gh/git и для агентов. Для Tor: url = "tor".
+# Пароль в адресе допустим, программа его нигде не показывает.
+# [proxy]
+# url = "socks5h://127.0.0.1:9050"
+# telegram = true
+# github = true
+# agents = true
+# no_proxy = ["localhost", "127.0.0.1"]
 
 # Codex не сообщает стоимость: она считается по токенам и этим ценам
 # (долларов за миллион токенов). Модель без цены не учитывается в лимитах.

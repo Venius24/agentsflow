@@ -882,6 +882,7 @@
       <span class="meta" id="cwd"></span>
       <div id="project-controls" hidden><select id="project-select" aria-label="Проект"></select><button type="button" id="project-switch">Сменить</button><div id="project-status" aria-live="polite"></div></div>
       <span class="meta" id="app-version"></span>
+      <span class="meta" id="proxy-info" hidden></span>
     </div>
   </aside>
   <div class="stage">
@@ -1461,7 +1462,8 @@ const translations = {
   "Кто в каких отделах, сколько они тратят, расписания и правила, которые отделы предлагают себе.": "Who is in which department, what they spend, schedules, and the rules departments propose for themselves.",
   "Ждут вашего решения: правила": "Rules waiting for your decision", "Расписаний пока нет.": "No schedules yet.",
   "Отделы пока не добавляли себе правил. Новые предложения появятся здесь и в «Ждёт вас».": "Departments haven't added any rules yet. New proposals will show up here and under “Waiting for you”.",
-  "Прочее": "Other", "Экспорт в Markdown": "Export to Markdown", "Экспорт в JSONL": "Export to JSONL"
+  "Прочее": "Other", "Экспорт в Markdown": "Export to Markdown", "Экспорт в JSONL": "Export to JSONL",
+  "Прокси: ": "Proxy: ", "агенты": "agents"
 };
 function t(ru, vars = {}) {
   return (language === "en" ? (translations[ru] || ru) : ru).replace(/\{(\w+)\}/g, (match, key) => key in vars ? vars[key] : match);
@@ -2351,6 +2353,14 @@ function connect() {
     else setConn("", t("переподключение…"));
   };
 }
+// A small plain line about the proxy, when there is one. textContent only: the address comes from the server.
+function showProxy(proxy) {
+  const node = $("#proxy-info");
+  const on = !!(proxy && proxy.enabled && typeof proxy.url_masked === "string" && proxy.url_masked);
+  node.hidden = !on;
+  node.textContent = on ? t("Прокси: ") + proxy.url_masked : "";
+  node.title = on ? [proxy.telegram && "Telegram", proxy.github && "GitHub", proxy.agents && t("агенты")].filter(Boolean).join(", ") : "";
+}
 async function loadState() {
   try {
     const r = await fetch(api("/api/state"));
@@ -2365,6 +2375,7 @@ async function loadState() {
     $("#project-controls").hidden = !s.projects_enabled;
     if (s.projects_enabled && !projectsLoaded) try { await loadProjects(); } catch (_) {}
     if (typeof s.version === "string" && s.version) $("#app-version").textContent = "v" + s.version;
+    showProxy(s.proxy);
     if (s.home && !homeMode) {
       homeMode = true;
       $('[data-view-button="home"]').hidden = false;
@@ -4499,6 +4510,8 @@ function scOffice() {
   if (!projects.hidden) { $("#project-switch").className = "sc-btn"; tools.append(projects); }
   const version = $("#app-version").textContent;
   if (version) tools.append(el("span", "", "agentsflow " + version));
+  const proxyInfo = $("#proxy-info");
+  if (!proxyInfo.hidden) { const proxy = el("span", "", proxyInfo.textContent); proxy.title = proxyInfo.title; tools.append(proxy); }
   page.append(tools, errBox);
   root.replaceChildren(page);
 }

@@ -147,7 +147,7 @@ pub(crate) fn tool_diff(name: &str, input: &Value) -> Option<Event> {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClaudeOptions {
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -157,8 +157,23 @@ pub struct ClaudeOptions {
     pub mcp: Option<crate::ExtraMcp>,
     /// More folders the agent may work in (`--add-dir`).
     pub add_dirs: Vec<PathBuf>,
-    /// Extra environment of the CLI process.
-    pub env: Vec<(String, String)>,
+    /// Extra environment of the CLI process (the proxy variables among them).
+    pub env: crate::EnvPairs,
+}
+// By hand: a value of `env` may be a proxy address with a password.
+impl std::fmt::Debug for ClaudeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeOptions")
+            .field("model", &self.model)
+            .field("cwd", &self.cwd)
+            .field("mail", &self.mail)
+            .field("effort", &self.effort)
+            .field("bypass", &self.bypass)
+            .field("mcp", &self.mcp)
+            .field("add_dirs", &self.add_dirs)
+            .field("env", &crate::env_names(&self.env))
+            .finish()
+    }
 }
 
 const STDOUT_BUFFER_SIZE: usize = 10 * 1024 * 1024;
@@ -295,6 +310,7 @@ impl ClaudeSession {
         }
         // The bot's token is not the agent's business.
         command.env_remove(crate::TELEGRAM_TOKEN_VAR);
+        command.env_remove(crate::PROXY_VAR);
         for var in crate::GITHUB_TOKEN_VARS {
             command.env_remove(var);
         }

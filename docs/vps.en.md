@@ -71,6 +71,8 @@ journalctl -u agentsflow -f
 
 The bot answers only the users in `AGENTSFLOW_TELEGRAM_USERS`. Write `/help` to it, then a task as text.
 
+If the server cannot reach Telegram or a model API, add the line `AGENTSFLOW_PROXY=socks5h://127.0.0.1:9050` to `/etc/agentsflow.env` (Tor on the server itself; `tor` means the same) or the address of your HTTP proxy, or set `[proxy]` in the home's `agentsflow.toml`. The `agentsflow-watch` service reads the same file, so its Telegram messages go through the proxy too. The agent CLIs need the proxy as well, but the gateway only passes them environment variables: see the [README](../README.en.md#proxy) about Node-based CLIs that do not understand `socks5://` and about an unreachable proxy not being bypassed. To check from the server: `agentsflow doctor --live`.
+
 The watchdog is a separate service that asks the gateway "are you alive?" once a minute, writes to you in Telegram if it goes silent, and terminates a hung process so that systemd brings up a new one. It takes the bot token and your ID from the same `/etc/agentsflow.env`:
 
 ```sh

@@ -268,6 +268,47 @@ Full list of commands: `/team`, `/requests`, `/board`, `/task`, `/mail`, `/ask`,
 
 Messages pass through Telegram's servers and are not end-to-end encrypted. They may contain agent commands and parts of mail; do not enable the bridge if commands or diffs contain secrets.
 
+## Proxy
+
+If Telegram or a model provider is unreachable from your network, the gateway's outgoing traffic and the processes it starts can go through a proxy: HTTP(S), SOCKS5 or Tor. There is one address:
+
+- `http://host:port`, `https://host:port`, `socks5://host:port` or `socks5h://host:port`. With `socks5h` the proxy resolves names, which is what Tor needs; otherwise names are resolved here and leak past Tor. The shortcut `tor` means `socks5h://127.0.0.1:9050` (Tor Browser listens on 9150: `socks5h://127.0.0.1:9150`). A plain `socks5://` on port 9050 or 9150 makes the program warn about the name leak.
+- A login and password in the address are allowed: `http://login:password@host:port`. The program never shows them: not in the log, errors, `/api/state`, `doctor` output, Telegram messages or `Debug` output.
+
+Where the address comes from, strongest first: the `--proxy URL` flag (on `serve`, `flow`, `watch`, `doctor`, `claude`, `codex`), the `AGENTSFLOW_PROXY` variable, the `[proxy]` table in `agentsflow.toml` (`--home` mode). `--proxy off` or `AGENTSFLOW_PROXY=off` turns the proxy off even when the file names one. The address changes only on restart.
+
+```sh
+# Tor: start Tor first (the service on port 9050 or Tor Browser on 9150)
+agentsflow serve --telegram --proxy tor
+```
+
+```toml
+# agentsflow.toml (--home mode)
+[proxy]
+url = "socks5h://127.0.0.1:9050"
+telegram = true     # gateway -> Telegram (default true)
+github = true       # gateway -> gh and git: repository events, pull requests (true)
+agents = true       # agent processes: claude, codex, ACP (true)
+no_proxy = ["localhost", "127.0.0.1"]   # addresses that skip the proxy; loopback is always listed
+```
+
+What goes through the proxy:
+
+- **Telegram.** The bot's polling, messages and file transfers. The watcher's (`watch`) Telegram messages too; its check of the local `alive_url` goes direct.
+- **`gh` and `git`.** With `github = true`, `gh` calls and `git fetch`/`git push` get the same environment variables. Local git commands (`diff`, `log`, a clone from a folder) are untouched. Addresses like `git@github.com:` go through ssh, which does not read these variables.
+- **Agents.** Every `claude`, `codex` and ACP agent process gets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (and the lowercase variants) and a `NO_PROXY` with `localhost`, `127.0.0.1`, `::1` and your `no_proxy`, so the agent's own calls back to the gateway (mail and tasks on 127.0.0.1) skip the proxy. With `agents = false` nothing is set. Agents do not receive `AGENTSFLOW_PROXY` itself.
+- **Not proxied.** The gateway's listener on 127.0.0.1: it is a server, not a client.
+
+A department can have its own proxy: `proxy = "http://127.0.0.1:8118"` or `proxy = "off"` in `department.toml` (see [docs/departments.en.md](docs/departments.en.md#proxy)).
+
+What a proxy does not guarantee:
+
+- **The gateway cannot force an agent CLI to use the proxy.** It only sets environment variables; whether the CLI reads them and which address kinds it understands is up to the CLI. Many Node-based CLIs understand only `http://` and `https://` in `HTTPS_PROXY` and ignore `socks5://`. For Tor, run an HTTP-to-SOCKS bridge (for example Privoxy with the line `forward-socks5t / 127.0.0.1:9050 .`) and give its address to the agents through a department's `proxy`, or set `agents = false` and use the CLI's own proxy setting. The program does not check how your CLI version behaves.
+- **An unreachable proxy is not bypassed.** When a proxy is set but does not answer, the gateway does not connect directly: Telegram requests fail, the server log gets a line naming the proxy (without its password), and polling retries with a growing pause. There is no silent direct path: it would defeat the proxy.
+- The variables holding the address (and password) are visible to processes of the same user, like any environment variable.
+
+To check: `agentsflow doctor --live --proxy tor` prints a "proxy" line with the address without its password, whether the port accepts connections, and whether one real request reached Telegram through the proxy. An enabled proxy also shows on the page (a caption at the bottom left and in "Other" in departments mode) and on the bot's "Team" screen.
+
 ## Tasks (the board)
 
 A card has a title, description, assignee, progress, labels, a note, a mail thread and creation/modification times. Statuses: `backlog`, `todo`, `in_progress`, `review`, `done`, `blocked`, `archived`. The `--log` journal stores a full snapshot after every change; on restore, the last snapshot in the history wins. At most 500 non-archived cards.

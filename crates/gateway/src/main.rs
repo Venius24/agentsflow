@@ -17,6 +17,7 @@ mod mentor;
 mod orchestrator;
 mod projectmem;
 mod projects;
+mod proxy;
 mod review;
 mod rules;
 mod runs;
@@ -44,7 +45,9 @@ async fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "doctor") {
         let Some(options) = doctor::Options::parse(&args[1..]) else {
-            eprintln!("Usage: agentsflow doctor [--live] [--codex-bin PATH] [--home DIR]");
+            eprintln!(
+                "Usage: agentsflow doctor [--live] [--codex-bin PATH] [--home DIR] [--proxy URL]"
+            );
             return ExitCode::from(2);
         };
         return if doctor::run(options).await {

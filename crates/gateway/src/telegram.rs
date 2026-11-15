@@ -34,6 +34,9 @@ pub struct Config {
     users: Vec<i64>,
     api: String,
     prompts: bool,
+    client: reqwest::Client,
+    /// The proxy of this client, kept to name it in the log (always masked).
+    proxy: Option<String>,
 }
 
 impl Config {
@@ -80,6 +83,8 @@ impl Config {
             users,
             api,
             prompts: true,
+            client: crate::proxy::client(None, Duration::from_secs(500))?,
+            proxy: None,
         })
     }
 
@@ -88,18 +93,54 @@ impl Config {
         format!("{}/file/bot{}", self.api.trim_end_matches('/'), self.token)
     }
 
+    pub(crate) fn set_proxy(&mut self, url: Option<&str>) -> Result<()> {
+        self.client = crate::proxy::client(url, Duration::from_secs(500))?;
+        self.proxy = url.map(str::to_owned);
+        Ok(())
+    }
+
+    /// A transport failure while a proxy is set: said in the log with the
+    /// proxy named (masked) and the error stripped of credentials. API
+    /// answers (the bot's own errors) are not the proxy's doing.
+    fn log_transport_error(&self, action: &str, result: &Result<Value, frankenstein::Error>) {
+        let (Some(url), Err(error)) = (&self.proxy, result) else {
+            return;
+        };
+        if matches!(error, frankenstein::Error::Api(_)) {
+            return;
+        }
+        crate::server_diag!(
+            "telegram: {action} through proxy {} failed: {}; no direct fallback, retrying",
+            crate::proxy::masked(url),
+            crate::proxy::describe_error(error, url)
+        );
+    }
+
     fn bot(&self) -> Bot {
-        Bot::new_url(format!(
-            "{}/bot{}",
-            self.api.trim_end_matches('/'),
-            self.token
-        ))
+        Bot::builder()
+            .api_url(format!(
+                "{}/bot{}",
+                self.api.trim_end_matches('/'),
+                self.token
+            ))
+            .client(self.client.clone())
+            .build()
     }
 }
 
 /// How much of a mail fits into the chat: Telegram allows 4096 characters.
 const MAIL_DIRECT_LIMIT: usize = 3500;
 const MAIL_PREVIEW_LIMIT: usize = 400;
+
+/// The status screen's line about the proxy (masked); none without a proxy.
+fn proxy_line(lang: Lang, settings: &crate::proxy::Settings, token: &str) -> Option<String> {
+    let url = settings.masked()?;
+    Some(i18n::render(
+        lang,
+        "🌐 Прокси: {url}",
+        &[("url", &message_text(&url, token, 200))],
+    ))
+}
 
 fn message_text(text: &str, token: &str, limit: usize) -> String {
     let source = redact(text, token);
@@ -1134,6 +1175,9 @@ impl Bridge {
                     }
                     let attempt = self.failures.entry(chat).or_default();
                     *attempt = (*attempt + 1).min(7);
+                    if *attempt == 1 {
+                        self.config.log_transport_error("sending", &error);
+                    }
                     let delay =
                         retry_after(&error).unwrap_or_else(|| (1_u64 << (*attempt - 1)).min(60));
                     self.retry_at.insert(chat, now + Duration::from_secs(delay));
@@ -1271,6 +1315,9 @@ impl Bridge {
             (text, json!({"inline_keyboard":rows}))
         } else {
             let mut text = tr(lang, "<b>👥 Команда</b>").to_owned();
+            if let Some(line) = proxy_line(lang, &crate::proxy::current(), &self.config.token) {
+                text.push_str(&format!("\n{line}"));
+            }
             let mut buttons = Vec::new();
             for (index, member) in self.team.members.iter().enumerate() {
                 let state = self
@@ -2495,7 +2542,9 @@ async fn poll(config: Config, tx: mpsc::UnboundedSender<Value>, mut stop: watch:
                 continue;
             }
         }
-        if !connected {
+        if config.proxy.is_some() {
+            config.log_transport_error(if connected { "polling" } else { "connection" }, &result);
+        } else if !connected {
             crate::server_diag!("telegram: connection failed; retrying");
         }
         let wait = retry_after(&result).unwrap_or(delay);
@@ -3082,6 +3131,95 @@ mod tests {
         server.abort();
     }
 
+    /// A Bot-API-shaped request: through a proxy it reaches the proxy and
+    /// not the API address; with a dead proxy it fails and still does not go
+    /// to the API address directly.
+    #[tokio::test]
+    async fn bot_requests_use_the_proxy_and_never_fall_back_to_direct() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_address = api.local_addr().unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let len = socket.read(&mut bytes).await.unwrap();
+            let body = r#"{"ok":true,"result":{"username":"proxied_bot"}}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&bytes[..len]).into_owned()
+        });
+        let mut config =
+            Config::parse("secret".into(), "11", format!("http://{api_address}")).unwrap();
+        config
+            .set_proxy(Some(&format!("http://u:hunter2@{proxy_address}")))
+            .unwrap();
+        let answer: Value = config
+            .bot()
+            .request::<Value, Value>("getMe", None)
+            .await
+            .unwrap();
+        assert_eq!(answer["result"]["username"], "proxied_bot");
+        let request = seen.await.unwrap();
+        assert!(
+            request.starts_with(&format!("POST http://{api_address}/botsecret/getMe ")),
+            "{request}"
+        );
+        // The proxy login travels to the proxy, not to the API.
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("proxy-authorization: basic ")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), api.accept())
+                .await
+                .is_err()
+        );
+        // Now the proxy is gone.
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gone_address = gone.local_addr().unwrap();
+        drop(gone);
+        config
+            .set_proxy(Some(&format!("http://u:hunter2@{gone_address}")))
+            .unwrap();
+        let failed: Result<Value, _> = config.bot().request::<Value, Value>("getMe", None).await;
+        let error = failed.unwrap_err();
+        assert!(!matches!(error, frankenstein::Error::Api(_)), "{error}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), api.accept())
+                .await
+                .is_err(),
+            "the request must not go to the API directly"
+        );
+        // And the message for the log names the proxy without its password.
+        let note =
+            crate::proxy::describe_error(&error, &format!("http://u:hunter2@{gone_address}"));
+        assert!(!note.contains("hunter2"), "{note}");
+    }
+
+    #[test]
+    fn status_screen_names_the_proxy_without_its_password() {
+        let none = crate::proxy::Settings::default();
+        assert_eq!(proxy_line(Lang::Ru, &none, "t"), None);
+        let on =
+            crate::proxy::Settings::with_url(Some("socks5h://u:hunter2@127.0.0.1:9050")).unwrap();
+        let ru = proxy_line(Lang::Ru, &on, "t").unwrap();
+        let en = proxy_line(Lang::En, &on, "t").unwrap();
+        assert!(
+            ru.starts_with("🌐 Прокси: socks5h://***:***@127.0.0.1:9050"),
+            "{ru}"
+        );
+        assert!(
+            en.starts_with("🌐 Proxy: socks5h://***:***@127.0.0.1:9050"),
+            "{en}"
+        );
+        assert!(!ru.contains("hunter2") && !en.contains("hunter2"));
+    }
     #[tokio::test]
     async fn permission_callbacks_and_unauthorized_updates() {
         tokio::task::LocalSet::new().run_until(async {

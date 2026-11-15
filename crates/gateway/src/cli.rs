@@ -9,7 +9,7 @@ use agentsflow_events::Event;
 use anyhow::Result;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-pub const USAGE: &str = "Usage: agentsflow serve [--port N] [--home DIR] [--cwd DIR] [--projects DIR] [--agents claude,codex | --team pair|trio|FILE] [--claude-model M] [--codex-model M] [--sandbox read-only|workspace-write] [--codex-bin PATH] [--workflow FILE] [--log FILE | --no-log] [--mail-thread-limit N] [--yes] [--allow-bypass] [--telegram]\n       agentsflow flow FILE --task <text> --yes [--team pair|trio|FILE] [--allow-bypass] [options]\n       agentsflow <claude|codex> \"<prompt>\" [--model <m>] [--cwd <dir>] [--yes] [--sandbox <read-only|workspace-write>] [--codex-bin <path>]\n       agentsflow team init [FILE] | team check <pair|trio|FILE> | team show\n       agentsflow doctor [--live] [--codex-bin PATH] [--home DIR]\n       agentsflow --version";
+pub const USAGE: &str = "Usage: agentsflow serve [--port N] [--home DIR] [--cwd DIR] [--projects DIR] [--agents claude,codex | --team pair|trio|FILE] [--claude-model M] [--codex-model M] [--sandbox read-only|workspace-write] [--codex-bin PATH] [--workflow FILE] [--log FILE | --no-log] [--mail-thread-limit N] [--yes] [--allow-bypass] [--telegram] [--proxy URL]\n       agentsflow flow FILE --task <text> --yes [--team pair|trio|FILE] [--allow-bypass] [--proxy URL] [options]\n       agentsflow <claude|codex> \"<prompt>\" [--model <m>] [--cwd <dir>] [--yes] [--sandbox <read-only|workspace-write>] [--codex-bin <path>] [--proxy URL]\n       agentsflow team init [FILE] | team check <pair|trio|FILE> | team show\n       agentsflow doctor [--live] [--codex-bin PATH] [--home DIR] [--proxy URL]\n       agentsflow watch --home DIR [--once] [--proxy URL]\n       agentsflow --version";
 
 fn truncate(text: &str) -> String {
     let mut chars = text.chars();
@@ -126,6 +126,7 @@ pub struct Command {
     yes: bool,
     sandbox: Option<SandboxMode>,
     bin: Option<PathBuf>,
+    proxy: Option<crate::proxy::RawUrl>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Command> {
@@ -146,11 +147,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Command> {
         yes: false,
         sandbox: None,
         bin: None,
+        proxy: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--yes" => command.yes = true,
-            "--model" | "--cwd" | "--sandbox" | "--codex-bin" => {
+            "--model" | "--cwd" | "--sandbox" | "--codex-bin" | "--proxy" => {
                 let value = args.next()?;
                 if value.starts_with("--") || value.is_empty() {
                     return None;
@@ -158,6 +160,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Command> {
                 match arg.as_str() {
                     "--model" => command.model = Some(value),
                     "--cwd" => command.cwd = Some(value.into()),
+                    "--proxy" => command.proxy = Some(crate::proxy::RawUrl::new(value)),
                     "--sandbox" if command.agent == "codex" => {
                         command.sandbox = Some(match value.as_str() {
                             "read-only" => SandboxMode::Read_only,
@@ -176,6 +179,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Command> {
 }
 
 pub async fn run(command: Command) -> Result<()> {
+    let from_env = std::env::var("AGENTSFLOW_PROXY").ok();
+    let proxy = crate::proxy::Settings::resolve(
+        command.proxy.as_ref(),
+        from_env.as_deref(),
+        &crate::proxy::Config::default(),
+    )?;
+    let env = proxy.agent_env(None);
     if command.agent == "claude" {
         let session = ClaudeSession::start(ClaudeOptions {
             model: command.model,
@@ -185,7 +195,7 @@ pub async fn run(command: Command) -> Result<()> {
             effort: None,
             bypass: false,
             add_dirs: Vec::new(),
-            env: Vec::new(),
+            env,
         })
         .await?;
         run_turn(session, "claude", &command.prompt, command.yes).await
@@ -198,6 +208,7 @@ pub async fn run(command: Command) -> Result<()> {
             mail: None,
             effort: None,
             bypass: false,
+            env,
         })
         .await?;
         run_turn(session, "codex", &command.prompt, command.yes).await
@@ -276,7 +287,7 @@ impl FlowCommand {
                     );
                 }
                 "--cwd" | "--agents" | "--team" | "--claude-model" | "--codex-model"
-                | "--sandbox" | "--codex-bin" => {
+                | "--sandbox" | "--codex-bin" | "--proxy" => {
                     serve_args.push(arg.clone());
                     serve_args.push(
                         rest.next()
@@ -307,6 +318,7 @@ impl FlowCommand {
     pub async fn run(self) -> Result<bool> {
         tokio::task::LocalSet::new()
             .run_until(async move {
+                crate::proxy::install(self.options.proxy.clone());
                 let runtime = crate::runtime::Runtime::new(self.options)?;
                 let (_, mut events) = runtime.hub.subscribe();
                 let (stop, receiver) = tokio::sync::watch::channel(false);
@@ -426,6 +438,29 @@ mod tests {
         assert!(text.starts_with("[tool] Write \""));
         assert!(text.ends_with("..."));
         assert_eq!(truncate(&"я".repeat(201)).chars().count(), 203);
+    }
+    #[test]
+    fn one_shot_commands_and_flow_take_a_proxy() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for agent in ["claude", "codex"] {
+            let cmd = parse_args(args(&[agent, "hi", "--proxy", "http://u:hunter2@h:1"])).unwrap();
+            assert_eq!(cmd.proxy.as_ref().unwrap().as_str(), "http://u:hunter2@h:1");
+        }
+        assert!(parse_args(args(&["claude", "hi", "--proxy"])).is_none());
+        assert!(parse_args(args(&["claude", "hi", "--proxy", "--yes"])).is_none());
+        assert!(parse_args(args(&["claude", "hi"])).unwrap().proxy.is_none());
+        // `flow` hands it on to the same parser as `serve`.
+        let flow = FlowCommand::parse(&args(&[
+            "workflows/does-not-exist.toml",
+            "--task",
+            "t",
+            "--yes",
+            "--proxy",
+            "ftp://u:hunter2@h",
+        ]));
+        let error = format!("{:#}", flow.err().unwrap());
+        assert!(error.contains("proxy"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
     #[test]
     fn parses_options_and_rejects_invalid_commands() {

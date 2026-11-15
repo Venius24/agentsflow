@@ -51,6 +51,7 @@ title = "Пиар"
 description = "Посты, анонсы, тексты для соцсетей"   # по нему оркестратор выбирает отдел
 default_risk = "external"       # internal | external; по умолчанию external
 max_parallel = 1                # задач отдела одновременно
+# proxy = "off"                 # свой прокси агентов отдела или "off" (см. раздел «Прокси»)
 
 [limits]
 task_usd = 3.0                  # бюджет одной задачи
@@ -264,6 +265,34 @@ kill_hung = true
   Register-ScheduledTask -TaskName 'agentsflow-watch' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn)
   Start-ScheduledTask agentsflow-watch
   ```
+
+## Прокси
+
+Если Telegram или сервер модели недоступны из вашей сети, весь исходящий трафик шлюза и агентов можно пустить через прокси (HTTP, HTTPS, SOCKS5, Tor). Адрес и порядок выбора (`--proxy`, `AGENTSFLOW_PROXY`, таблица ниже) описаны в [README](../README.md#прокси). В режиме `--home` настройки лежат в `agentsflow.toml`:
+
+```toml
+# agentsflow.toml
+[proxy]
+url = "socks5h://127.0.0.1:9050"        # или "tor"; http://, https://, socks5://, socks5h://
+telegram = true                         # шлюз -> Telegram Bot API (по умолчанию true)
+github = true                          # шлюз -> gh и git: события репозитория, pull request (true)
+agents = true                          # процессы агентов: claude, codex, ACP (true)
+no_proxy = ["localhost", "127.0.0.1"]   # мимо прокси; loopback в списке всегда
+```
+
+`home check` проверяет адрес и показывает его без пароля. Логин и пароль в адресе допустимы, программа их не показывает.
+
+**Свой прокси у отдела.** В `department.toml`, до первой таблицы:
+
+```toml
+proxy = "http://127.0.0.1:8118"   # или "off": агенты этого отдела идут без прокси
+```
+
+- Значение действует только на агентов этого отдела. `"off"` ничего не задаёт их процессам; адрес заменяет общий (`url` из `agentsflow.toml`, `--proxy`) и действует даже при `agents = false`: так у Telegram может быть Tor, а у отдела — HTTP-мост, который понимает CLI.
+- Нет строки `proxy` — отдел использует общий прокси, если `agents = true`.
+- Неверный адрес `home check` покажет ошибкой, как и остальные поля отдела.
+
+Шлюз не может заставить агента пользоваться прокси: он задаёт процессу `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` и `NO_PROXY` (с loopback, чтобы обращения агента к шлюзу шли напрямую), а читает ли их CLI, решает CLI. Многие CLI на Node игнорируют `socks5://` в `HTTPS_PROXY`; для Tor нужен мост HTTP в SOCKS или собственная настройка CLI. Если прокси задан, но недоступен, шлюз не подключается напрямую, а завершает запрос ошибкой и пишет в журнал сервера адрес прокси (без пароля). Проверка: `agentsflow doctor --live --home DIR`.
 
 ## Telegram
 

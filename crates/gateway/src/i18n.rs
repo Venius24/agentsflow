@@ -308,6 +308,7 @@ const ENGLISH: &[(&str, &str)] = &[
         "📁 Project: {name}. Team restarted.",
     ),
     ("(пусто)", "(empty)"),
+    ("🌐 Прокси: {url}", "🌐 Proxy: {url}"),
     (
         "{cost} · {input} → {output} токенов",
         "{cost} · {input} → {output} tokens",

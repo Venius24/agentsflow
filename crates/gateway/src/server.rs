@@ -51,6 +51,8 @@ pub struct ServeOptions {
     mail_thread_limit: usize,
     /// `--home DIR`: departments instead of a standing team.
     home: Option<PathBuf>,
+    proxy_arg: Option<crate::proxy::RawUrl>,
+    proxy: crate::proxy::Settings,
 }
 impl ServeOptions {
     #[cfg(test)]
@@ -89,8 +91,20 @@ impl ServeOptions {
             options.team = Team::filtered_pair(options.claude, options.codex)?;
         }
         options.team.check_bypass(options.allow_bypass)?;
+        let proxy_config = match &options.home {
+            Some(home) => crate::home::Config::load(home)?.proxy,
+            None => crate::proxy::Config::default(),
+        };
+        let env_proxy = std::env::var("AGENTSFLOW_PROXY").ok();
+        options.proxy = crate::proxy::Settings::resolve(
+            options.proxy_arg.as_ref(),
+            env_proxy.as_deref(),
+            &proxy_config,
+        )?;
         if options.telegram_requested {
-            options.telegram = Some(crate::telegram::Config::from_env()?);
+            let mut telegram = crate::telegram::Config::from_env()?;
+            telegram.set_proxy(options.proxy.telegram_url())?;
+            options.telegram = Some(telegram);
         }
         Ok(Some(options))
     }
@@ -115,6 +129,8 @@ impl ServeOptions {
             no_log: false,
             mail_thread_limit: crate::hub::MAX_THREAD_MAILS,
             home: None,
+            proxy_arg: None,
+            proxy: crate::proxy::Settings::default(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -142,6 +158,7 @@ impl ServeOptions {
                 "--projects" => options.projects.push(value.into()),
                 "--log" => options.log = Some(value.into()),
                 "--home" => options.home = Some(value.into()),
+                "--proxy" => options.proxy_arg = Some(crate::proxy::RawUrl::new(value.as_str())),
                 "--workflow" => options.workflows.push(value.into()),
                 "--port" => options.port = value.parse().ok()?,
                 "--mail-thread-limit" => {
@@ -206,6 +223,7 @@ impl ServeOptions {
             mail: None,
             mail_agent_tokens: MailAgentTokens::default(),
             mail_thread_limit: self.mail_thread_limit,
+            proxy: self.proxy.clone(),
         }
     }
 }
@@ -611,7 +629,7 @@ async fn get_state(State(state): State<AppState>) -> Json<Value> {
         .map(|(id, actor)| (id.to_string(), actor.state()))
         .collect();
     Json(
-        json!({"version": env!("CARGO_PKG_VERSION"), "cwd": state.cwd, "projects_enabled": state.projects.as_ref().is_some_and(|p| p.enabled()), "agents": agents, "team": state.team.members, "workflow": state.manager.state(), "home": state.runs.as_ref().map(|runs| runs.home().root.to_string_lossy().into_owned())}),
+        json!({"version": env!("CARGO_PKG_VERSION"), "cwd": state.cwd, "projects_enabled": state.projects.as_ref().is_some_and(|p| p.enabled()), "agents": agents, "team": state.team.members, "workflow": state.manager.state(), "home": state.runs.as_ref().map(|runs| runs.home().root.to_string_lossy().into_owned()), "proxy": crate::proxy::current().state()}),
     )
 }
 async fn get_projects(State(state): State<AppState>) -> Response {
@@ -962,6 +980,10 @@ pub async fn serve(options: ServeOptions, specs: Vec<Spec>) -> Result<()> {
     LocalSet::new().run_until(serve_local(options, specs)).await
 }
 async fn serve_local(mut options: ServeOptions, specs: Vec<Spec>) -> Result<()> {
+    crate::proxy::install(options.proxy.clone());
+    if let Some(url) = options.proxy.masked() {
+        crate::diag::diag("INFO", &format!("proxy: {url}"));
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, options.port)).await?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().simple().to_string();
@@ -1266,6 +1288,8 @@ mod tests {
                 });
                 let (status, state) = project_request(port, token, "GET", "/api/state", "").await;
                 assert_eq!(status, 200);
+                assert_eq!(state["proxy"]["enabled"], false);
+                assert!(state["proxy"]["url_masked"].is_null());
                 assert_eq!(state["cwd"], b.to_string_lossy().as_ref());
                 let (_, tasks) = project_request(port, token, "GET", "/api/tasks", "").await;
                 assert!(tasks["tasks"].as_array().unwrap().is_empty());
@@ -2369,6 +2393,38 @@ mod tests {
         assert!(ServeOptions::parse(&args(&["--no-log"])).unwrap().no_log);
         assert!(ServeOptions::parse(&args(&["--agents", "claude,other"])).is_none());
         assert!(ServeOptions::parse(&args(&["--port", "99999"])).is_none());
+    }
+
+    #[test]
+    fn proxy_flag_is_resolved_masked_and_validated() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let options = ServeOptions::parse(&args(&["--proxy", "tor"])).unwrap();
+        assert_eq!(options.proxy.url(), Some("socks5h://127.0.0.1:9050"));
+        assert_eq!(
+            options.runtime_options().proxy.url(),
+            Some("socks5h://127.0.0.1:9050")
+        );
+        let options = ServeOptions::parse(&args(&[
+            "--proxy",
+            "http://alice:hunter2@proxy.example:3128",
+        ]))
+        .unwrap();
+        let state = options.proxy.state();
+        assert_eq!(state["enabled"], true);
+        assert_eq!(state["url_masked"], "http://***:***@proxy.example:3128/");
+        assert!(!state.to_string().contains("hunter2"));
+        let error = ServeOptions::parse_checked(&args(&["--proxy", "ftp://alice:hunter2@h"]))
+            .err()
+            .unwrap();
+        assert!(!format!("{error:#}").contains("hunter2"));
+        assert!(ServeOptions::parse(&args(&["--proxy"])).is_none());
+        // `off` wins over anything the environment says.
+        assert!(
+            !ServeOptions::parse(&args(&["--proxy", "off"]))
+                .unwrap()
+                .proxy
+                .enabled()
+        );
     }
 
     #[test]

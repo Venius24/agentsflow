@@ -130,11 +130,16 @@ impl RunEnv {
                 } else {
                     Vec::new()
                 },
-                env: if in_repo {
-                    let (key, value) = crate::projectmem::NO_AUTO_MEMORY;
-                    vec![(key.to_owned(), value.to_owned())]
-                } else {
-                    Vec::new()
+                env: {
+                    let mut env = if in_repo {
+                        let (key, value) = crate::projectmem::NO_AUTO_MEMORY;
+                        vec![(key.to_owned(), value.to_owned())]
+                    } else {
+                        Vec::new()
+                    };
+                    // The proxy installed at start; a department's own `proxy` decides for its agents.
+                    env.extend(crate::proxy::current().agent_env(member.proxy.as_ref()));
+                    env
                 },
             },
         )
@@ -2101,10 +2106,16 @@ impl Engine {
                 &format!("запуск {run_id}: наставник {}", preset.title),
             );
         }
+        if let Some(proxy) = &dept.proxy {
+            for secret in proxy.secrets() {
+                crate::diag::add_secret(secret);
+            }
+        }
         let mut plan = dept.run_plan_with(&task.id, kind, mentor)?;
         for member in &mut plan.team.members {
             member.repos = project.repos.clone();
             member.workdir = project.worktree.clone();
+            member.proxy = dept.proxy.clone();
         }
         plan.spec.bind("brief", text);
         for file in [REQUEST_FILE, QUESTIONS_FILE] {

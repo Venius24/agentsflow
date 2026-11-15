@@ -53,6 +53,7 @@ title = "PR"
 description = "Posts, announcements, social media texts"   # the orchestrator picks a department by this
 default_risk = "external"       # internal | external; external by default
 max_parallel = 1                # tasks of this department at the same time
+# proxy = "off"                 # the department agents' own proxy, or "off" (see the Proxy section)
 
 [limits]
 task_usd = 3.0                  # budget for one task
@@ -258,6 +259,34 @@ The watchdog needs the same `AGENTSFLOW_TELEGRAM_TOKEN` and `AGENTSFLOW_TELEGRAM
   Register-ScheduledTask -TaskName 'agentsflow-watch' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn)
   Start-ScheduledTask agentsflow-watch
   ```
+
+## Proxy
+
+If Telegram or a model provider is unreachable from your network, all outgoing traffic of the gateway and the agents can go through a proxy (HTTP, HTTPS, SOCKS5, Tor). The address and the order of precedence (`--proxy`, `AGENTSFLOW_PROXY`, the table below) are described in the [README](../README.en.md#proxy). In `--home` mode the settings live in `agentsflow.toml`:
+
+```toml
+# agentsflow.toml
+[proxy]
+url = "socks5h://127.0.0.1:9050"        # or "tor"; http://, https://, socks5://, socks5h://
+telegram = true                         # gateway -> Telegram Bot API (default true)
+github = true                           # gateway -> gh and git: repository events, pull requests (true)
+agents = true                           # agent processes: claude, codex, ACP (true)
+no_proxy = ["localhost", "127.0.0.1"]   # skip the proxy; loopback is always listed
+```
+
+`home check` validates the address and shows it without its password. A login and password in the address are allowed; the program never shows them.
+
+**A department's own proxy.** In `department.toml`, before the first table:
+
+```toml
+proxy = "http://127.0.0.1:8118"   # or "off": this department's agents go without a proxy
+```
+
+- The value applies only to this department's agents. `"off"` sets nothing in their processes; an address replaces the common one (`url` in `agentsflow.toml`, `--proxy`) and applies even with `agents = false`: so Telegram can use Tor while a department uses an HTTP bridge its CLI understands.
+- With no `proxy` line, the department uses the common proxy when `agents = true`.
+- A bad address is an error in `home check`, like the other department fields.
+
+The gateway cannot force an agent to use the proxy: it sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` in the process (with loopback, so the agent's calls to the gateway go direct), and whether the CLI reads them is up to the CLI. Many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; for Tor use an HTTP-to-SOCKS bridge or the CLI's own setting. When a proxy is set but unreachable, the gateway does not connect directly: the request fails with an error and the server log names the proxy (without its password). To check: `agentsflow doctor --live --home DIR`.
 
 ## Telegram
 

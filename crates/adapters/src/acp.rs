@@ -25,6 +25,8 @@ pub struct AcpOptions {
     pub cwd: Option<PathBuf>,
     pub mail: Option<crate::MailConfig>,
     pub diagnostic: Option<fn(&str)>,
+    /// Extra environment of the agent (the proxy variables among them).
+    pub env: crate::EnvPairs,
 }
 
 pub struct AcpSession {
@@ -87,7 +89,11 @@ impl AcpSession {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        for (key, value) in &opts.env {
+            cmd.env(key, value);
+        }
         cmd.env_remove(crate::TELEGRAM_TOKEN_VAR);
+        cmd.env_remove(crate::PROXY_VAR);
         for var in crate::GITHUB_TOKEN_VARS {
             cmd.env_remove(var);
         }

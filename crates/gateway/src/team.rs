@@ -47,6 +47,9 @@ pub struct Member {
     /// Where a Claude agent starts when not in `repos[0]`: the run's worktree.
     #[serde(skip)]
     pub workdir: Option<std::path::PathBuf>,
+    /// The department's own `proxy`, set for one run; none: the gateway's proxy applies.
+    #[serde(skip)]
+    pub proxy: Option<crate::proxy::Override>,
 }
 
 fn guard_enabled() -> bool {

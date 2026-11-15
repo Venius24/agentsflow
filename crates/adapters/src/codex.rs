@@ -204,7 +204,7 @@ fn error_message(error: &TurnError) -> String {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CodexOptions {
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -213,6 +213,23 @@ pub struct CodexOptions {
     pub mail: Option<crate::MailConfig>,
     pub effort: Option<String>,
     pub bypass: bool,
+    /// Extra environment of the app server (the proxy variables among them).
+    pub env: crate::EnvPairs,
+}
+// By hand: a value of `env` may be a proxy address with a password.
+impl std::fmt::Debug for CodexOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexOptions")
+            .field("model", &self.model)
+            .field("cwd", &self.cwd)
+            .field("sandbox", &self.sandbox)
+            .field("bin", &self.bin)
+            .field("mail", &self.mail)
+            .field("effort", &self.effort)
+            .field("bypass", &self.bypass)
+            .field("env", &crate::env_names(&self.env))
+            .finish()
+    }
 }
 
 fn access_settings(bypass: bool, sandbox: Option<SandboxMode>) -> (AskForApproval, SandboxMode) {
@@ -319,6 +336,12 @@ impl CodexSession {
             .env(crate::TELEGRAM_TOKEN_VAR, "");
         for var in crate::GITHUB_TOKEN_VARS {
             builder = builder.env(var, "");
+        }
+        // The gateway's own proxy setting may hold a password; the agent gets
+        // the proxy only through `opts.env`.
+        builder = builder.env(crate::PROXY_VAR, "");
+        for (key, value) in &opts.env {
+            builder = builder.env(key, value);
         }
         if let Some(effort) = opts.effort {
             builder = builder.config_override("model_reasoning_effort", json!(effort).to_string());

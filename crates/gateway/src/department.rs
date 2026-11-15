@@ -203,6 +203,9 @@ struct Raw {
     /// How finished code leaves the department.
     #[serde(default)]
     delivery: Option<Delivery>,
+    /// `"off"` or a proxy URL for this department's agents; absent: the gateway's proxy.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +226,8 @@ pub struct Department {
     pub worktree: bool,
     pub source: Option<Source>,
     pub delivery: Option<Delivery>,
+    /// The department's own proxy for its agents, `off` included.
+    pub proxy: Option<crate::proxy::Override>,
     pub dir: PathBuf,
 }
 
@@ -328,6 +333,12 @@ impl Department {
                 }
             }
         }
+        let proxy = raw
+            .proxy
+            .as_deref()
+            .map(crate::proxy::Override::parse)
+            .transpose()
+            .context("proxy: use \"off\" or a URL (http, https, socks5, socks5h) or \"tor\"")?;
         if raw.delivery.is_some() {
             if raw.source.is_none() {
                 bail!("delivery needs [source] with repo");
@@ -464,6 +475,7 @@ impl Department {
             worktree: raw.worktree,
             source: raw.source,
             delivery: raw.delivery,
+            proxy,
             dir: dir.to_path_buf(),
         })
     }
@@ -751,6 +763,36 @@ next = "review"
                 AgentKind::Gemini | AgentKind::Opencode | AgentKind::Acp
             ));
         }
+    }
+
+    #[test]
+    fn department_proxy_is_off_a_url_or_absent() {
+        let with = |line: &str| {
+            Department::parse(
+                &SAMPLE.replace(
+                    "description = \"Посты и анонсы\"\n",
+                    &format!("description = \"Посты и анонсы\"\n{line}\n"),
+                ),
+                Path::new("pr"),
+            )
+        };
+        assert_eq!(with("").unwrap().proxy, None);
+        assert_eq!(
+            with("proxy = \"off\"").unwrap().proxy,
+            Some(crate::proxy::Override::Off)
+        );
+        assert_eq!(
+            with("proxy = \"tor\"").unwrap().proxy,
+            Some(crate::proxy::Override::Url(
+                "socks5h://127.0.0.1:9050".into()
+            ))
+        );
+        let error = format!("{:#}", with("proxy = \"ftp://u:hunter2@h\"").unwrap_err());
+        assert!(error.contains("proxy"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(with("proxy = \"\"").is_err());
+        let shown = format!("{:?}", with("proxy = \"http://u:hunter2@h:3128\"").unwrap());
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     #[test]
