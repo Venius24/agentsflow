@@ -48,6 +48,9 @@ pub struct Limits {
     /// What to do with a silent run.
     #[serde(default)]
     pub on_stall: OnStall,
+    /// What to do with a run a restart of the server cut off.
+    #[serde(default)]
+    pub on_restart: OnRestart,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -60,6 +63,7 @@ impl Default for Limits {
             stall_mins: None,
             tool_stall_mins: None,
             on_stall: OnStall::default(),
+            on_restart: OnRestart::default(),
         }
     }
 }
@@ -84,6 +88,17 @@ pub enum OnStall {
     /// Restart the silent step once, then ask the owner.
     #[default]
     Restart,
+    /// Only ask the owner.
+    Notify,
+}
+
+/// What the gateway does with a run a restart of the server cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRestart {
+    /// Continue at the interrupted step by itself, unless it is not safe.
+    #[default]
+    Resume,
     /// Only ask the owner.
     Notify,
 }
@@ -551,6 +566,14 @@ impl Department {
                 self.id
             ));
         }
+        if self.live && self.limits.on_restart == OnRestart::Resume {
+            warnings.push(format!(
+                "{}: live department continues a run cut off by a server restart by itself; \
+                 an outside action is recognised only for known tools, set on_restart = \"notify\" \
+                 to decide yourself",
+                self.id
+            ));
+        }
         if self.source.is_some() {
             let rules = self.rules().to_lowercase();
             if !UNTRUSTED_MARKS.iter().any(|mark| rules.contains(mark)) {
@@ -1000,9 +1023,19 @@ roles = ["fallback"]
         let live = SAMPLE.replace("[limits]", "live = true\n\n[limits]");
         let dept = Department::parse(&live, Path::new("pr")).unwrap();
         assert!(dept.warnings().iter().any(|w| w.contains("on_stall")));
+        assert!(dept.warnings().iter().any(|w| w.contains("on_restart")));
         let notify = live.replace("[limits]", "[limits]\non_stall = \"notify\"");
         let dept = Department::parse(&notify, Path::new("pr")).unwrap();
-        assert!(dept.warnings().is_empty());
+        assert!(dept.warnings().iter().all(|w| !w.contains("on_stall")));
+        let both = notify.replace("[limits]", "[limits]\non_restart = \"notify\"");
+        let dept = Department::parse(&both, Path::new("pr")).unwrap();
+        assert!(dept.warnings().is_empty(), "{:?}", dept.warnings());
+        assert_eq!(dept.limits.on_restart, OnRestart::Notify);
+        let plain = Department::parse(SAMPLE, Path::new("pr")).unwrap();
+        assert_eq!(plain.limits.on_restart, OnRestart::Resume);
+        let wrong = SAMPLE.replace("[limits]", "[limits]\non_restart = \"later\"");
+        let error = Department::parse(&wrong, Path::new("pr")).unwrap_err();
+        assert!(format!("{error:#}").contains("later"), "{error:#}");
     }
 
     #[test]

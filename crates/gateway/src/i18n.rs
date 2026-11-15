@@ -258,6 +258,10 @@ const ENGLISH: &[(&str, &str)] = &[
         "🔇 <b>{dept}</b>: “{title}” is silent. What should happen to the run?",
     ),
     (
+        "⏸ <b>{dept}</b>: «{title}» прерван перезапуском сервера на шаге {step}. Что делать с запуском?",
+        "⏸ <b>{dept}</b>: “{title}” was cut off by a server restart at step {step}. What should happen to the run?",
+    ),
+    (
         "🧱 <b>{dept}</b>: «{title}» застряла: {reason}\n\n{summary}",
         "🧱 <b>{dept}</b>: “{title}” is stuck: {reason}\n\n{summary}",
     ),

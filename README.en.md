@@ -253,6 +253,7 @@ Everything on the page is also available in the bot, under the same names. At th
 | Card: status, assignee, title, description | Card fields | Buttons "Статус" ("Status"), "Исполнитель" ("Assignee"), "Название" ("Title"), "Описание" ("Description") |
 | Start, accept, return, archive | Card buttons | The same buttons; accept and archive ask for confirmation |
 | A silent department run | A "молчит N мин" ("silent for N min") card in "Ждёт вас": wait, restart the step, stop | A "🔇 молчит" ("🔇 silent") card with the same buttons |
+| A run cut off by a gateway restart that waits for a decision | A "прерван перезапуском, шаг N" ("cut off by a restart, step N") card with the same three buttons | A "⏸ прерван перезапуском сервера" ("⏸ cut off by a server restart") card with the same buttons |
 | Closing comment on GitHub | In the task card: "Опубликовать комментарий" ("Post the comment") / "Не нужно" ("Not needed") | A "💬 опубликовать комментарий?" ("💬 post the comment?") card |
 | Dragging a card | With the mouse | Not available: the "Статус" menu replaces it |
 | Mail: list, thread, reply, new message | "Почта" | "Почта", `/mail`, `/mail <agent> <subject> \| <text>` |

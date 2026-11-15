@@ -1242,6 +1242,10 @@ const translations = {
   " мин": " min",
   "внутреннее": "internal",
   "молчит ": "silent for ",
+  "прерван перезапуском, шаг ": "cut off by a restart, step ",
+  "Прерван перезапуском сервера, шаг ": "Cut off by a server restart, step ",
+  "ждёт вашего решения": "waits for your decision",
+  "Сервер перезапустился посреди этого шага, и сам он не продолжается (причина в письме о перезапуске). Подождать, продолжить шаг в новой сессии или остановить запуск?": "The server restarted in the middle of this step and it does not continue by itself (the restart notice says why). Wait, continue the step in a new session, or stop the run?",
   "уйдёт наружу": "external",
   "Агенты ничего не делают дольше, чем разрешено отделу. Подождать, перезапустить шаг в новой сессии или остановить запуск?": "The agents have been idle longer than the department allows. Wait, restart the step in a new session, or stop the run?",
   "Подождать ещё": "Wait longer",
@@ -2987,6 +2991,8 @@ function replyForm(placeholder, label, send, card) {
 // A run that went quiet, and a closing comment waiting for the owner's word.
 function silentRun(work) { return work.state === "running" && work.silent_since_ms != null; }
 function silentMins(work) { return Math.max(1, Math.floor((Date.now() - work.silent_since_ms) / 60000)); }
+// A run a restart of the server cut off waits as a silent one, with the same three choices.
+function silentLabel(work) { return work.interrupted_step ? t("прерван перезапуском, шаг ") + work.interrupted_step : t("молчит ") + silentMins(work) + t(" мин"); }
 function eventLabel(event) { return event.repo + (event.number != null ? "#" + event.number : ""); }
 function safeUrl(url) { return /^https:\/\/\S+$/.test(url || "") ? url : ""; }
 function workLinks(work) {
@@ -3014,12 +3020,12 @@ function waitCard(task) {
   const head = el("h3", "", task.title);
   head.prepend(el("span", "chip", work.department));
   const silent = silentRun(work);
-  card.append(head, el("p", "", [silent ? t("молчит ") + silentMins(work) + t(" мин") : workStates[work.state] || work.state, work.risk === "external" ? t("уйдёт наружу") : t("внутреннее"), workSpent(work)].join(" · ")));
+  card.append(head, el("p", "", [silent ? silentLabel(work) : workStates[work.state] || work.state, work.risk === "external" ? t("уйдёт наружу") : t("внутреннее"), workSpent(work)].join(" · ")));
   const links = workLinks(work);
   if (links.length) { const row = el("p", "board-meta"); links.forEach((a, i) => { if (i) row.append(" · "); row.append(a); }); card.append(row); }
   const btns = el("div", "btns");
   if (silent) {
-    card.append(el("p", "home-reason", t("Агенты ничего не делают дольше, чем разрешено отделу. Подождать, перезапустить шаг в новой сессии или остановить запуск?")));
+    card.append(el("p", "home-reason", work.interrupted_step ? t("Сервер перезапустился посреди этого шага, и сам он не продолжается (причина в письме о перезапуске). Подождать, продолжить шаг в новой сессии или остановить запуск?") : t("Агенты ничего не делают дольше, чем разрешено отделу. Подождать, перезапустить шаг в новой сессии или остановить запуск?")));
     btns.append(
       act(t("Подождать ещё"), "", supervise(task, "wait"), card),
       act(t("Перезапустить шаг"), "primary", supervise(task, "restart"), card),
@@ -3785,7 +3791,7 @@ function scTasks() { return [...taskCards.values()].filter(t => t.work && t.stat
 const SC_ORDER = { running: 0, waiting: 1, review: 2, stuck: 3, queued: 4, done: 5, cancelled: 6 };
 function scWaitLabel(task) {
   const w = task.work;
-  if (silentRun(w)) return t("молчит ") + silentMins(w) + t(" мин");
+  if (silentRun(w)) return silentLabel(w);
   if (w.comment_draft) return t("комментарий");
   if (w.state === "waiting") return w.proposal ? t("новый отдел") : t("вопрос");
   return w.state === "review" ? t("приёмка") : w.state === "stuck" ? t("застряла") : "";
@@ -4065,7 +4071,7 @@ function scInfo(task) {
   const src = { owner: ["user", t("От вас")], orchestrator: ["orch", t("От оркестратора")], schedule: ["cal", t("По расписанию")] }[w.source] || ["run", w.source ? t("Заказ отдела ") + w.source : t("Источник неизвестен")];
   nodes.push(scInfoRow(src[0], src[1], w.parent ? t("для ") + w.parent : ""));
   nodes.push(scInfoRow("clock", workStates[w.state] || w.state, w.returns ? t("возвратов ") + w.returns : ""));
-  if (silentRun(w)) nodes.push(scInfoRow("clock", t("Молчит ") + silentMins(w) + t(" мин"), t("признаков жизни нет")));
+  if (silentRun(w)) nodes.push(w.interrupted_step ? scInfoRow("clock", t("Прерван перезапуском сервера, шаг ") + w.interrupted_step, t("ждёт вашего решения")) : scInfoRow("clock", t("Молчит ") + silentMins(w) + t(" мин"), t("признаков жизни нет")));
   const links = workLinks(w);
   if (links.length) {
     const row = el("div", "sc-row");

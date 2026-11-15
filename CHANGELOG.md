@@ -13,6 +13,14 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 - Proxy for what the gateway sends out and starts: HTTP, HTTPS, SOCKS5 and Tor (`tor` is `socks5h://127.0.0.1:9050`). Set with `--proxy URL` (on `serve`, `flow`, `watch`, `doctor`, `claude`, `codex`), `AGENTSFLOW_PROXY` or `[proxy]` in `agentsflow.toml` (`url`, `telegram`, `github`, `agents`, `no_proxy`). It carries the bot's Telegram traffic and file transfers, the watcher's messages (not its local alive check), `gh` and the network `git` calls, and sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (with loopback) for Claude, Codex and ACP agents. A department can have its own `proxy = "..."` or `proxy = "off"` in `department.toml`.
 - The proxy address may hold a login and password, which are masked everywhere: log, errors, `/api/state`, `doctor`, Telegram and `Debug` output. `/api/state` has a `proxy` object, the page and the bot's "Team" screen show a proxy line, `home check` validates the settings, and `agentsflow doctor` reports the proxy, with `--live` whether its port accepts connections and whether Telegram answers through it.
 - A configured proxy that does not answer is never bypassed: the request fails and the log names the (masked) proxy. The gateway cannot make an agent CLI use a proxy, and many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; see the README.
+- Department runs survive a gateway crash or restart. A run keeps a journal (`runs/<task>/state.json`, written atomically) with the current step, loop counters, outputs of finished steps, spend, active time and outward actions; after a start the task continues from the interrupted step in a fresh session, without running finished steps again. Budget and timeout count on from what was spent, downtime excluded; `max_parallel` and monthly limits apply.
+- `on_restart = "resume" | "notify"` in a department's `[limits]`. A step that already did something outward, a second cut-off of the same step, or `notify` waits for the owner with the three choices of a silent run (wait, restart the step, stop). A journal that cannot be read is moved aside as `state.broken.json` and the task goes to the owner.
+- A graceful stop (Ctrl+C, service stop) keeps the journal, so a planned restart continues the runs too.
+- `home check` warns about a `live = true` department that continues runs by itself after a restart.
+
+### Changed
+
+- After a restart the owner gets one message about all interrupted runs (continued and waiting for a decision) instead of one per run.
 
 ## [0.1.0] - 2026-11-16
 

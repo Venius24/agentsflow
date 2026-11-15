@@ -45,6 +45,8 @@ The home is a git repository: every added rule, new department and limit change 
 5. **Acceptance.** An `internal` task (a report, an analysis, a draft for you) is accepted by the orchestrator: it accepts, returns it once with a comment, or hands it to you. An `external` task (a post, a letter, a change in someone else's system) always comes to you: "✅ Принять" ("✅ Accept"), "🔁 Ещё круг" ("🔁 Another round"), "✍ Вернуть с замечанием" ("✍ Return with a comment").
 6. **Stuck.** Review not passed, time ran out, budget spent: the task stops and a summary arrives with what was done, how much was spent, and the buttons "Ещё круг" and "Закрыть" ("Close").
 
+If the gateway crashed or was restarted in the middle of a run, the task does not start over: after the start it continues from the interrupted step (see "Gateway restart").
+
 ## department.toml
 
 ```toml
@@ -64,6 +66,7 @@ max_loops = 2                   # review rounds
 stall_mins = 10                 # how long agents may stay silent before the run is considered stuck
 tool_stall_mins = 30            # the same while a long command (build, tests) is running
 on_stall = "restart"            # restart | notify: one automatic restart of the step, or just ask you
+on_restart = "resume"           # resume | notify: after a gateway restart continue the run by itself, or just ask you
 
 [[agent]]                       # 1-4 agents, at least one doer
 id = "writer"
@@ -129,7 +132,7 @@ The default roster (the template for a new department and the common department)
 
 These agents are not started until needed. A Codex doer has a catch: without `[prices.codex]` its work does not count toward the dollar budget, and the guard does not see its actions (writing is limited by the sandbox, while reading other people's folders is forbidden only in the brief).
 
-`home check` shows the errors of all departments at once, and warnings: no reviewer, the reviewer is the same model as the doer, bypass mode, `live` with automatic restart of a silent step, a department with `[source]` whose rules do not say that outside text is data, and `delivery = "pr"` into a repository with a `deploy/` folder.
+`home check` shows the errors of all departments at once, and warnings: no reviewer, the reviewer is the same model as the doer, bypass mode, `live` with automatic restart of a silent step or with continuing after a gateway restart (`on_restart = "resume"`), a department with `[source]` whose rules do not say that outside text is data, and `delivery = "pr"` into a repository with a `deploy/` folder.
 
 ## Mentor
 
@@ -185,6 +188,28 @@ When a run is silent longer than allowed:
 
 Silence is reported once; any new agent event clears the mark. For a department with `live = true` it is better to turn off the automatic restart (`on_stall = "notify"`); `home check` reminds you of this.
 
+### Gateway restart
+
+While a run goes, the gateway keeps its journal `runs/<task>/state.json`: the workflow, the current step, loop counters, the outputs of finished steps, the agent sessions, spend, active time, the mentor, and whether the current step has already done something outward. The journal is written whole to a temporary file that then replaces the old one, so a cut-off write does not damage it. It is updated on every step, on every spend and every 30 seconds, and removed when the run ends, however it ends.
+
+When the gateway starts and finds a run that was going in the previous process (it crashed, the watchdog killed it, the machine rebooted), the task goes back to the queue and continues from the interrupted step in a fresh session. Finished steps do not run again: their outputs for `{prev.output}` and `{<id>.output}` come from the journal. The agent gets the same note as on a restart of a silent step: the previous session was cut off, the files in the run folder are still there, continue from this point and do not repeat sends, publications and pushes that were already done. The task budget and `timeout_mins` keep counting from what was already spent, and downtime does not count towards `timeout_mins`. The queue is the usual one: `max_parallel` and the department's monthly limit are respected.
+
+The gateway does not continue the step by itself, and asks you instead, when:
+
+- the interrupted step had already done something outward (the same rule as for a silent step);
+- a restart cuts off this step for the second time in a row, so a gateway that crashes in a loop does not burn the budget;
+- the department has `on_restart = "notify"`.
+
+Such a run takes its place in the department's queue and waits: the task card (page and Telegram) shows "прерван перезапуском, шаг N" ("cut off by a restart, step N") and the same three buttons as a silent run: "Подождать ещё" ("Wait more"), "Перезапустить шаг" ("Restart the step", continue the step in a fresh session), "Остановить" ("Stop"). While it waits, the task's time does not run.
+
+If there is nothing to continue from, the task gets stuck with a reason, and "Ещё круг" ("Another round") starts it over: there is no journal (the run was started by an older gateway), it cannot be read (then it is kept next to it as `state.broken.json`, and the gateway keeps working), the department's workflow has changed since, the budget is already spent or the time is up.
+
+After the start you get one message about all interrupted runs (on the page and in Telegram): how many continued and how many wait for your decision, with task titles, steps and reasons.
+
+A normal stop of the gateway (Ctrl+C, a service stop) also keeps the journal and leaves the task "in progress", so a planned restart, for example after a rebuild, continues the runs the same way. Such a stop does not count as a cut-off of the step.
+
+For a department with `live = true` it is better to turn continuing off (`on_restart = "notify"`); `home check` reminds you of this.
+
 ## Events from a repository
 
 A department can create tasks by itself from GitHub events. The gateway listens to nothing from outside: every `poll_secs` seconds it asks `gh` (at most 60 calls an hour per department), and turns each new event into one internal (`internal`) task.
@@ -238,7 +263,7 @@ To comment, select a line number (or "Comment on file"), write a comment, and se
 
 ## Gateway watchdog
 
-`agentsflow watch --home DIR` is a separate small process that watches the gateway from outside. Every `interval_secs` it asks `GET /api/alive` (the only route without a token; it answers only `{ok, version}`). If the gateway is silent `misses` times in a row, the watchdog writes to you in Telegram directly, not through the gateway, and with `kill_hung = true` it also terminates the hung process so that autostart brings up a new one (no more than once in 5 minutes and no more than three times in a row; only the `agentsflow` process listening on the port is terminated). When the gateway answers again, you get "снова работает" ("working again"). If Telegram is unavailable at that moment, the message is not lost: the watchdog repeats it at every following look (for up to an hour, at most 20 messages). The watchdog reads only `agentsflow.toml`, so a broken `department.toml` does not stop it. After a restart the gateway itself sends which runs were interrupted.
+`agentsflow watch --home DIR` is a separate small process that watches the gateway from outside. Every `interval_secs` it asks `GET /api/alive` (the only route without a token; it answers only `{ok, version}`). If the gateway is silent `misses` times in a row, the watchdog writes to you in Telegram directly, not through the gateway, and with `kill_hung = true` it also terminates the hung process so that autostart brings up a new one (no more than once in 5 minutes and no more than three times in a row; only the `agentsflow` process listening on the port is terminated). When the gateway answers again, you get "снова работает" ("working again"). If Telegram is unavailable at that moment, the message is not lost: the watchdog repeats it at every following look (for up to an hour, at most 20 messages). The watchdog reads only `agentsflow.toml`, so a broken `department.toml` does not stop it. After a restart the gateway itself sends one message about the interrupted runs: which continued from the interrupted step and which wait for your decision (see "Gateway restart").
 
 ```toml
 # agentsflow.toml
@@ -325,7 +350,7 @@ The reader shows `result.md` and the text files from `artifacts/` page by page r
 | `POST /api/tasks/{id}/proposal` `{create}` | the decision on a new department |
 | `POST /api/tasks/{id}/return` `{text}` | return with a comment |
 | `POST /api/tasks/{id}/stop`, `/retry` | stop, put back in the queue |
-| `POST /api/tasks/{id}/supervise/{wait\|restart\|stop\|publish\|drop}` | a silent run: wait, restart the step, stop; a closing comment: publish, not needed; 409 if the run is no longer going |
+| `POST /api/tasks/{id}/supervise/{wait\|restart\|stop\|publish\|drop}` | a silent run, or a run that waits for a decision after a gateway restart: wait, restart the step, stop; a closing comment: publish, not needed; 409 if the run is no longer going |
 | `GET /api/alive` | without a token: `{ok, version}`, for the watchdog |
 | `POST /api/agent/note` `{agent, text, files?}` | a note to the agent of a running task (`agent` of the form `department:member:task`); files are copied into the run folder and the note names the copies; 409 if the task is not running |
 | `GET /api/tasks/{id}/result` | the text of result.md |
