@@ -75,7 +75,7 @@ agentsflow serve --cwd path/to/project
 cargo run -p agentsflow-gateway -- serve --cwd path/to/project
 ```
 
-Environment check: `agentsflow doctor` reports whether `git`, `claude` and `codex` are found and start. `agentsflow doctor --live` additionally gives each agent one short task (a few tokens) and catches changes in the CLI output format; the test `crates/adapters/tests/claude_format.rs` checks the same thing against a recorded real Claude turn. CI has no real CLIs, so run the live check after updating `claude` or `codex`.
+Environment check: `agentsflow doctor` reports whether `git`, `claude` and `codex` are found and start. `agentsflow doctor --live` additionally gives each agent one short task (a few tokens) and catches changes in the CLI output format; the test `crates/adapters/tests/claude_format.rs` checks the same thing against a recorded real Claude turn. CI has no real CLIs, so run the live check after updating `claude` or `codex`. With `--home DIR` or `--notify URL`, `--live` also sends one test notification per destination ([Outbound notifications](#outbound-notifications)).
 
 The server prints one line like `agentsflow: http://127.0.0.1:7878/?token=…`. Open it in a browser.
 
@@ -92,6 +92,7 @@ By default Codex runs in the `read-only` sandbox and asks permission for every w
 |---|---|
 | `agentsflow serve [--port N] [--cwd DIR] [--team pair\|trio\|FILE] [--allow-bypass] [--workflow FILE]…` | Server and web page. `--port 0` picks a free port. |
 | `agentsflow serve --home DIR [--telegram]` | Departments mode: orchestrator, task queue, schedules ([docs/departments.en.md](docs/departments.en.md)). |
+| `agentsflow serve … [--notify URL]…` | Send events to Slack, Discord, ntfy or your own endpoint ([Outbound notifications](#outbound-notifications)). |
 | `agentsflow home init DIR` / `home check [DIR]` | Create a home with a common department, or check one. |
 | `agentsflow watch --home DIR [--once]` | Gateway watchdog: polls `/api/alive`, writes to Telegram if the gateway goes silent, and kills a hung process so autostart brings up a new one ([docs/departments.en.md](docs/departments.en.md#gateway-watchdog)). |
 | `agentsflow team init [FILE]` / `team check <pair\|trio\|FILE>` / `team show` | Create a configuration, check a team, or show the presets. |
@@ -191,7 +192,7 @@ All `/api/*` routes require a token: the query parameter `?token=…` or the `x-
 | `POST /api/agent/interrupt` `{agent}` | Interrupt a member's current turn. 200 / 404 / 409 (not busy); main token only. |
 | `POST /api/agent/restart` `{agent}` | Stop the turn and restart the session. 200 / 404 / 409; main token only. |
 | `POST /api/permission` `{agent, id, allow}` | Answer a permission request. |
-| `GET /api/state` | Working folder, agent states, current workflow. |
+| `GET /api/state` | Working folder, agent states, current workflow, `notify`: the hosts, formats and events of outbound notifications (never the URLs). |
 | `GET /api/projects` | The current project and the available projects; main token only. |
 | `POST /api/project/switch` `{path}` | Switch project after the team has stopped working; main token only. |
 | `GET /api/health` | Version, uptime and member states; main token only. |
@@ -267,6 +268,82 @@ Everything on the page is also available in the bot, under the same names. At th
 Full list of commands: `/team`, `/requests`, `/board`, `/task`, `/mail`, `/ask`, `/agent`, `/stop`, `/run`, `/stats`, `/log`, `/export`, `/mute`, `/unmute`, `/status`, `/more`, `/help`. A test checks that every command in the bot's menu is actually handled. The "Ещё" screen gathers statistics, workflow launch, agent history, export, silence and help. Times in messages are UTC.
 
 Messages pass through Telegram's servers and are not end-to-end encrypted. They may contain agent commands and parts of mail; do not enable the bridge if commands or diffs contain secrets.
+
+## Outbound notifications
+
+Besides the page and Telegram, the gateway can send events to other tools: Slack, Discord, Mattermost, ntfy or your own endpoint. Outbound only: the gateway still listens on `127.0.0.1` alone and accepts nothing from outside.
+
+What arrives is what Telegram tells the owner, at the same points.
+
+| Event | When |
+|---|---|
+| `needs_owner` | a permission request or a dangerous command, department questions, acceptance of a result that goes outside, a new-department proposal, a silent run, a proposed rule |
+| `result` | a task is accepted or done |
+| `stuck` | the review did not pass, a timeout, a budget, a stop by a limit |
+| `error` | an agent or run error |
+| `task_created` | a new task appeared (off by default) |
+| `spend_warning` | a department's spend nears its monthly limit or hits it (off by default) |
+
+A notification holds the event kind, a short title, the department, the task id and title, one or two lines of plain text, the spend if known, the time and the gateway version. **It holds no agent replies, diffs, file contents or command text**: the destination is a third party and these may contain secrets. From a stop reason only its kind is taken ("timeout", "budget"); the text of an agent's error stays home. Task titles go as they are, but `@here`, `@channel`, `@everyone` and user mentions are defused, so a title cannot ping anyone.
+
+A Slack or Discord webhook URL is a key in itself: whoever knows it can post to your channel. So the log, errors, `/api/state`, `doctor` and `home check` never print it, only the host. Keep the URL in an environment variable (`url_env`) rather than in a file that ends up in git.
+
+In departments mode the setup is in `agentsflow.toml`:
+
+```toml
+# Slack (Mattermost works too: same format)
+[[notify]]
+url_env = "SLACK_WEBHOOK_URL"     # the URL is read from an environment variable
+format = "slack"
+events = ["needs_owner", "result", "stuck", "error"]
+departments = ["dev"]             # empty: all departments
+
+# ntfy on your phone: only what needs you
+[[notify]]
+url = "https://ntfy.sh/my-private-topic-1f3a"
+format = "ntfy"
+events = ["needs_owner", "error"]
+```
+
+| Field | Meaning |
+|---|---|
+| `url` or `url_env` | The URL, or the name of the variable that holds it (exactly one of the two). `https` only; `http` is allowed for `localhost` and `127.0.0.1`. |
+| `format` | `json` (default), `slack`, `discord`, `ntfy`. |
+| `events` | Which events to send. Default `needs_owner`, `result`, `stuck`, `error`. |
+| `departments` | Only these departments. Empty: all. An event without a department (for example a permission request in a plain team) is not sent when the filter is set. |
+| `secret_env` | Name of the variable that holds the signing key. If set, the request gets the header `X-Agentsflow-Signature: sha256=<hex HMAC-SHA256 of the body>`. |
+
+For a plain `serve` (no departments) the URL is given by the `--notify` flag, which can be repeated:
+
+```
+agentsflow serve --notify https://hooks.slack.com/services/…
+agentsflow serve --notify env:SLACK_WEBHOOK_URL --notify ntfy=https://ntfy.sh/my-private-topic-1f3a
+```
+
+The format is guessed from the host (`hooks.slack.com` is `slack`, `discord.com` is `discord`, `ntfy.sh` is `ntfy`, otherwise `json`); name it explicitly with `slack=URL`. `env:NAME` reads the URL from a variable. A URL given as an argument is visible in the process list, so on a shared server prefer `env:` or `agentsflow.toml`. The flag also works with `--home`: it adds destinations to `[[notify]]`.
+
+Formats:
+
+| `format` | What is sent |
+|---|---|
+| `json` | An object: `schema` (1), `event`, `title`, `text`, `department`, `task_id`, `task_title`, `spend_usd`, `timestamp` (UTC, ISO 8601), `timestamp_ms`, `gateway_version`. Fields never disappear; unknown ones are `null`. |
+| `slack` | `{"text": …}` with simple Slack markup: a bold title, the lines, and below in italics the task, department and spend. `&`, `<`, `>` are escaped; `*`, `~` and the backtick are replaced with look-alikes. |
+| `discord` | `{"content": …}` with Discord markup, special characters escaped with a backslash; `allowed_mentions` is empty and links are not expanded. |
+| `ntfy` | Plain text as the body, headers `Title` (non-ASCII is encoded per RFC 2047) and `Priority` (`high` for `needs_owner`, `stuck`, `error`). |
+
+Delivery runs in the background and holds up neither a run nor the events: each destination has its own queue of 100 notifications (when full the oldest are dropped, with one line in the log). The request timeout is 10 s. A network error, 5xx and 429 are retried, up to three tries, pausing 1 s and then 2 s; a `Retry-After` in seconds is honoured, but no longer than 30 s. Other 4xx answers are not retried. A failure is written to `.agentsflow/server.log` with the host and the code, never the URL. The queue lives in memory: what was not sent is lost when the gateway restarts. On shutdown the gateway lets what is queued go out (up to 5 s).
+
+Checking the setup:
+
+```
+agentsflow home check DIR             # destinations by host, formats, events; a missing environment variable is an error
+agentsflow doctor --home DIR          # host, format and events of each destination
+agentsflow doctor --home DIR --live   # plus one test notification per destination: "доставлено (HTTP 200)" (delivered) or "не доставлено (…)" (not delivered)
+```
+
+`doctor` also takes `--notify` when you want to check a URL from the command line. The destinations without their URLs are in `GET /api/state` under `notify`: `[{host, format, events}]`.
+
+What it does not have: incoming webhooks (you cannot reply to a notification) and a delivery guarantee (an in-memory queue, three tries). If an event must not be lost, rely on Telegram and the page.
 
 ## Tasks (the board)
 

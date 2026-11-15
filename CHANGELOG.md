@@ -8,6 +8,10 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 
 ## [Unreleased]
 
+### Added
+
+- Outbound notifications: `[[notify]]` tables in `agentsflow.toml` and the repeated `serve --notify URL` flag send the events Telegram reports to the owner (`needs_owner`, `result`, `stuck`, `error`, and optionally `task_created`, `spend_warning`) to Slack, Discord, Mattermost, ntfy or a JSON endpoint, with `events` and `departments` filters and an optional `X-Agentsflow-Signature: sha256=…` HMAC header (`secret_env`). Notifications carry no agent output, diffs, file contents or command text, and mentions are defused per format. The webhook URL is a credential: it can be read from an environment variable (`url_env`) and is never printed (host only) in the log, errors, `/api/state`, `doctor` or `home check`. Delivery runs in the background per destination with a bounded queue, a 10 s timeout and up to three tries for network errors, 5xx and 429. `doctor --home DIR --live` sends one test notification per destination, `home check` validates the table, and `/api/state` shows `notify: [{host, format, events}]`.
+
 ## [0.1.0] - 2026-11-16
 
 ### Added
