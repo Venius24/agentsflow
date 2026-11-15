@@ -13,12 +13,14 @@ use std::{path::PathBuf, process::Command, time::Duration};
 const LIVE_PROMPT: &str = "Reply with the single word ok. Do not use any tools.";
 const LIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Options {
     pub live: bool,
     pub codex_bin: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub proxy: Option<crate::proxy::RawUrl>,
+    /// `--notify`, repeated: outgoing webhooks to check besides those of the home.
+    pub notify: Vec<crate::home::NotifyConfig>,
 }
 
 impl Options {
@@ -28,6 +30,7 @@ impl Options {
             codex_bin: None,
             home: None,
             proxy: None,
+            notify: Vec::new(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -39,6 +42,14 @@ impl Options {
                             .filter(|v| !v.is_empty() && !v.starts_with("--"))
                             .map(|v| crate::proxy::RawUrl::new(v.as_str()))?,
                     )
+                }
+                "--notify" => {
+                    let value = args
+                        .next()
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))?;
+                    options
+                        .notify
+                        .push(crate::home::NotifyConfig::from_flag(value));
                 }
                 "--home" => {
                     options.home = Some(
@@ -256,6 +267,58 @@ async fn proxy_lines(settings: &crate::proxy::Settings, live: bool) -> Vec<Line>
     lines
 }
 
+/// The outgoing webhooks of the report: each one's host, format and events, and
+/// with `--live` one test notification per destination. The URL is never shown.
+async fn notify_lines(
+    configs: &[crate::home::NotifyConfig],
+    live: bool,
+    policy: crate::notify::Policy,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let lang = crate::i18n::default_lang();
+    for (index, config) in configs.iter().enumerate() {
+        let target = match config.resolve() {
+            Ok(target) => target,
+            Err(error) => {
+                lines.push(Line::Fail(format!("уведомления #{}: {error:#}", index + 1)));
+                continue;
+            }
+        };
+        let what = format!(
+            "{} (формат {}, события {})",
+            target.host,
+            config.format,
+            config.events.join(",")
+        );
+        if !live {
+            lines.push(Line::Info(format!(
+                "уведомления: {what}; тестовое сообщение: doctor --live"
+            )));
+            continue;
+        }
+        let client = match crate::notify::client(policy) {
+            Ok(client) => client,
+            Err(error) => {
+                lines.push(Line::Fail(format!(
+                    "уведомления: {}: {error:#}",
+                    target.host
+                )));
+                continue;
+            }
+        };
+        let test = crate::notify::Notification::test(lang);
+        lines.push(
+            match crate::notify::deliver(&client, &target, &config.format, &test, policy).await {
+                Ok(code) => Line::Ok(format!("уведомления: {what}: доставлено (HTTP {code})")),
+                Err(failure) => {
+                    Line::Fail(format!("уведомления: {what}: не доставлено ({failure})"))
+                }
+            },
+        );
+    }
+    lines
+}
+
 pub async fn run(options: Options) -> bool {
     let mut lines = Vec::new();
     let config = options
@@ -359,6 +422,12 @@ pub async fn run(options: Options) -> bool {
             "не задан"
         },
     )));
+    let mut webhooks = home
+        .as_ref()
+        .map(|home| home.config.notify.clone())
+        .unwrap_or_default();
+    webhooks.extend(options.notify.iter().cloned());
+    lines.extend(notify_lines(&webhooks, options.live, crate::notify::Policy::ONCE).await);
     if options.live {
         println!(
             "Живой прогон: каждый агент получает одну короткую задачу, это тратит немного токенов."
@@ -467,7 +536,8 @@ mod tests {
                 live: false,
                 codex_bin: None,
                 home: None,
-                proxy: None
+                proxy: None,
+                notify: Vec::new()
             })
         );
         assert_eq!(
@@ -476,7 +546,8 @@ mod tests {
                 live: true,
                 codex_bin: Some("x".into()),
                 home: None,
-                proxy: None
+                proxy: None,
+                notify: Vec::new()
             })
         );
         assert!(Options::parse(&args(&["--codex-bin"])).is_none());
@@ -557,5 +628,87 @@ mod tests {
         )
         .await;
         assert!(matches!(line, Line::Fail(text) if text.contains("boom")));
+    }
+
+    async fn hook(status: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let app = axum::Router::new().route(
+            "/hook/credential",
+            axum::routing::post(move |body: String| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push(body);
+                    axum::http::StatusCode::from_u16(status).unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook/credential", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn live_check_sends_one_test_notification_per_destination() {
+        let (ok_url, ok_seen) = hook(200).await;
+        let (bad_url, bad_seen) = hook(404).await;
+        let configs = [
+            crate::home::NotifyConfig::from_flag(&ok_url),
+            crate::home::NotifyConfig::from_flag(&format!("slack={bad_url}")),
+            crate::home::NotifyConfig::from_flag("env:AGENTSFLOW_TEST_URL_NOT_SET_3"),
+        ];
+        let lines = notify_lines(&configs, true, crate::notify::Policy::ONCE).await;
+        assert_eq!(lines.len(), 3);
+        assert!(
+            matches!(&lines[0], Line::Ok(text) if text.contains("127.0.0.1") && text.contains("доставлено (HTTP 200)"))
+        );
+        assert!(
+            matches!(&lines[1], Line::Fail(text) if text.contains("не доставлено (HTTP 404)") && text.contains("slack"))
+        );
+        assert!(
+            matches!(&lines[2], Line::Fail(text) if text.contains("AGENTSFLOW_TEST_URL_NOT_SET_3"))
+        );
+        for line in &lines {
+            let shown = line.render();
+            assert!(
+                !shown.contains("credential") && !shown.contains("/hook"),
+                "{shown}"
+            );
+        }
+        // One try each (a 404 is final anyway), and the body is the test message.
+        let body: serde_json::Value = serde_json::from_str(&ok_seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["event"], "test");
+        assert_eq!(ok_seen.lock().unwrap().len(), 1);
+        assert!(bad_seen.lock().unwrap()[0].contains("\"text\""));
+    }
+
+    #[tokio::test]
+    async fn without_live_nothing_is_sent() {
+        let (url, seen) = hook(200).await;
+        let lines = notify_lines(
+            &[crate::home::NotifyConfig::from_flag(&url)],
+            false,
+            crate::notify::Policy::ONCE,
+        )
+        .await;
+        assert!(
+            matches!(&lines[0], Line::Info(text) if text.contains("127.0.0.1") && text.contains("--live"))
+        );
+        assert!(!lines[0].render().contains("credential"));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(
+            Options::parse(&args(&[
+                "--home",
+                "h",
+                "--live",
+                "--notify",
+                "https://ntfy.sh/t"
+            ]))
+            .is_some_and(|o| o.notify.len() == 1 && o.live)
+        );
+        assert!(Options::parse(&args(&["--notify"])).is_none());
     }
 }

@@ -312,6 +312,34 @@ proxy = "http://127.0.0.1:8118"   # or "off": this department's agents go withou
 - A bad address is an error in `home check`, like the other department fields.
 
 The gateway cannot force an agent to use the proxy: it sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` in the process (with loopback, so the agent's calls to the gateway go direct), and whether the CLI reads them is up to the CLI. Many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; for Tor use an HTTP-to-SOCKS bridge or the CLI's own setting. When a proxy is set but unreachable, the gateway does not connect directly: the request fails with an error and the server log names the proxy (without its password). To check: `agentsflow doctor --live --home DIR`.
+## Outbound notifications
+
+The gateway can send the same events that go to Telegram to Slack, Discord, Mattermost, ntfy or your own endpoint. Outbound only: there are no incoming webhooks. Formats, retries and checking are described in the [README](../README.en.md#outbound-notifications); here are the `[[notify]]` table and which event arrives when.
+
+```toml
+# agentsflow.toml, as many tables as you need
+[[notify]]
+url_env = "SLACK_WEBHOOK_URL"    # the URL from an environment variable; or url = "https://…", but not both
+format = "slack"                 # json (default) | slack | discord | ntfy
+events = ["needs_owner", "result", "stuck", "error"]   # this is the default
+departments = ["dev"]            # optional: only these departments; empty means all
+secret_env = "AGENTSFLOW_NOTIFY_SECRET"   # optional: the key of the X-Agentsflow-Signature header
+```
+
+A webhook URL is an access key to your channel. It is printed nowhere: not in the log, not in errors, not in `/api/state`, `doctor` or `home check`, only the host. `https` is allowed; `http` only for `localhost` and `127.0.0.1`. `home check` reports an error if the scheme is wrong, the format or an event is unknown, both `url` and `url_env` are set, or an environment variable (`url_env`, `secret_env`) is not set; a department that is not in the home gives a warning. `agentsflow.toml` itself loads without these variables, so the `watch` watchdog does not depend on them; `serve --home` will not start without them.
+
+| Event | When, in departments mode |
+|---|---|
+| `needs_owner` | a card waits for you: unanswered questions, a new-department proposal, a result for acceptance (external, or with `owner_review`), a GitHub comment draft, a silent run; a rule or a memory fact is proposed |
+| `result` | a task became "done" (accepted by the orchestrator or by you); orders placed with other departments do not count |
+| `stuck` | a task is stuck: the review did not pass, a timeout, the task budget, the monthly limit, a run cut off by a gateway restart |
+| `error` | a run failed for another reason |
+| `task_created` | a new task entered the queue (off until named in `events`) |
+| `spend_warning` | a department's spend reached `warn_ratio` of the monthly limit or hit it (off until named in `events`) |
+
+A stop you made yourself (the "Остановить" button on a silent run's card included) and a stop at gateway shutdown send nothing. The text of a stuck reason does not reach the notification, only its kind ("timeout", "budget"). Also kept out: agent replies, diffs, file contents, a task's result, the text of questions and commands.
+
+Checking: `agentsflow doctor --home DIR --live` sends one test notification per destination and prints, per host, "доставлено (HTTP …)" (delivered) or "не доставлено (…)" (not delivered).
 
 ## Telegram
 
