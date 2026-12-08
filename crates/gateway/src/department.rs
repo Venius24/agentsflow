@@ -48,6 +48,9 @@ pub struct Limits {
     /// What to do with a silent run.
     #[serde(default)]
     pub on_stall: OnStall,
+    /// What to do with a run a restart of the server cut off.
+    #[serde(default)]
+    pub on_restart: OnRestart,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -60,6 +63,7 @@ impl Default for Limits {
             stall_mins: None,
             tool_stall_mins: None,
             on_stall: OnStall::default(),
+            on_restart: OnRestart::default(),
         }
     }
 }
@@ -84,6 +88,17 @@ pub enum OnStall {
     /// Restart the silent step once, then ask the owner.
     #[default]
     Restart,
+    /// Only ask the owner.
+    Notify,
+}
+
+/// What the gateway does with a run a restart of the server cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRestart {
+    /// Continue at the interrupted step by itself, unless it is not safe.
+    #[default]
+    Resume,
     /// Only ask the owner.
     Notify,
 }
@@ -203,6 +218,9 @@ struct Raw {
     /// How finished code leaves the department.
     #[serde(default)]
     delivery: Option<Delivery>,
+    /// `"off"` or a proxy URL for this department's agents; absent: the gateway's proxy.
+    #[serde(default)]
+    proxy: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +241,8 @@ pub struct Department {
     pub worktree: bool,
     pub source: Option<Source>,
     pub delivery: Option<Delivery>,
+    /// The department's own proxy for its agents, `off` included.
+    pub proxy: Option<crate::proxy::Override>,
     pub dir: PathBuf,
 }
 
@@ -328,6 +348,12 @@ impl Department {
                 }
             }
         }
+        let proxy = raw
+            .proxy
+            .as_deref()
+            .map(crate::proxy::Override::parse)
+            .transpose()
+            .context("proxy: use \"off\" or a URL (http, https, socks5, socks5h) or \"tor\"")?;
         if raw.delivery.is_some() {
             if raw.source.is_none() {
                 bail!("delivery needs [source] with repo");
@@ -464,6 +490,7 @@ impl Department {
             worktree: raw.worktree,
             source: raw.source,
             delivery: raw.delivery,
+            proxy,
             dir: dir.to_path_buf(),
         })
     }
@@ -536,6 +563,14 @@ impl Department {
             warnings.push(format!(
                 "{}: live department restarts a silent step by itself; an outside action is \
                  recognised only for known tools, set on_stall = \"notify\" to decide yourself",
+                self.id
+            ));
+        }
+        if self.live && self.limits.on_restart == OnRestart::Resume {
+            warnings.push(format!(
+                "{}: live department continues a run cut off by a server restart by itself; \
+                 an outside action is recognised only for known tools, set on_restart = \"notify\" \
+                 to decide yourself",
                 self.id
             ));
         }
@@ -754,6 +789,36 @@ next = "review"
     }
 
     #[test]
+    fn department_proxy_is_off_a_url_or_absent() {
+        let with = |line: &str| {
+            Department::parse(
+                &SAMPLE.replace(
+                    "description = \"Посты и анонсы\"\n",
+                    &format!("description = \"Посты и анонсы\"\n{line}\n"),
+                ),
+                Path::new("pr"),
+            )
+        };
+        assert_eq!(with("").unwrap().proxy, None);
+        assert_eq!(
+            with("proxy = \"off\"").unwrap().proxy,
+            Some(crate::proxy::Override::Off)
+        );
+        assert_eq!(
+            with("proxy = \"tor\"").unwrap().proxy,
+            Some(crate::proxy::Override::Url(
+                "socks5h://127.0.0.1:9050".into()
+            ))
+        );
+        let error = format!("{:#}", with("proxy = \"ftp://u:hunter2@h\"").unwrap_err());
+        assert!(error.contains("proxy"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(with("proxy = \"\"").is_err());
+        let shown = format!("{:?}", with("proxy = \"http://u:hunter2@h:3128\"").unwrap());
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
     fn parses_with_defaults() {
         let dept = Department::parse(SAMPLE, Path::new("pr")).unwrap();
         assert_eq!(dept.id, "pr");
@@ -958,9 +1023,19 @@ roles = ["fallback"]
         let live = SAMPLE.replace("[limits]", "live = true\n\n[limits]");
         let dept = Department::parse(&live, Path::new("pr")).unwrap();
         assert!(dept.warnings().iter().any(|w| w.contains("on_stall")));
+        assert!(dept.warnings().iter().any(|w| w.contains("on_restart")));
         let notify = live.replace("[limits]", "[limits]\non_stall = \"notify\"");
         let dept = Department::parse(&notify, Path::new("pr")).unwrap();
-        assert!(dept.warnings().is_empty());
+        assert!(dept.warnings().iter().all(|w| !w.contains("on_stall")));
+        let both = notify.replace("[limits]", "[limits]\non_restart = \"notify\"");
+        let dept = Department::parse(&both, Path::new("pr")).unwrap();
+        assert!(dept.warnings().is_empty(), "{:?}", dept.warnings());
+        assert_eq!(dept.limits.on_restart, OnRestart::Notify);
+        let plain = Department::parse(SAMPLE, Path::new("pr")).unwrap();
+        assert_eq!(plain.limits.on_restart, OnRestart::Resume);
+        let wrong = SAMPLE.replace("[limits]", "[limits]\non_restart = \"later\"");
+        let error = Department::parse(&wrong, Path::new("pr")).unwrap_err();
+        assert!(format!("{error:#}").contains("later"), "{error:#}");
     }
 
     #[test]

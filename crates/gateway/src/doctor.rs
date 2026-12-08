@@ -13,11 +13,14 @@ use std::{path::PathBuf, process::Command, time::Duration};
 const LIVE_PROMPT: &str = "Reply with the single word ok. Do not use any tools.";
 const LIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Options {
     pub live: bool,
     pub codex_bin: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    pub proxy: Option<crate::proxy::RawUrl>,
+    /// `--notify`, repeated: outgoing webhooks to check besides those of the home.
+    pub notify: Vec<crate::home::NotifyConfig>,
 }
 
 impl Options {
@@ -26,11 +29,28 @@ impl Options {
             live: false,
             codex_bin: None,
             home: None,
+            proxy: None,
+            notify: Vec::new(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--live" => options.live = true,
+                "--proxy" => {
+                    options.proxy = Some(
+                        args.next()
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .map(|v| crate::proxy::RawUrl::new(v.as_str()))?,
+                    )
+                }
+                "--notify" => {
+                    let value = args
+                        .next()
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))?;
+                    options
+                        .notify
+                        .push(crate::home::NotifyConfig::from_flag(value));
+                }
                 "--home" => {
                     options.home = Some(
                         args.next()
@@ -168,8 +188,155 @@ fn team_uses(team: &crate::team::Team, name: &str) -> bool {
     })
 }
 
+/// The proxy lines of the report. Everything printed is masked. Whether the
+/// proxy's port accepts connections is always asked (a local, cheap look);
+/// with `live` there is also
+/// one real request to the Telegram API
+/// through it (never around it).
+async fn proxy_lines(settings: &crate::proxy::Settings, live: bool) -> Vec<Line> {
+    let (Some(url), Some(label)) = (settings.url(), settings.masked()) else {
+        return vec![Line::Info("proxy: not configured".into())];
+    };
+    let yes_no = |on: bool| if on { "on" } else { "off" };
+    let state = settings.state();
+    let mut lines = vec![Line::Info(format!(
+        "proxy: {label} (Telegram {}, GitHub {}, agents {})",
+        yes_no(state["telegram"] == true),
+        yes_no(state["github"] == true),
+        yes_no(state["agents"] == true),
+    ))];
+    if let Some((scheme, host, port)) = reqwest::Url::parse(url).ok().and_then(|parsed| {
+        Some((
+            parsed.scheme().to_owned(),
+            parsed.host_str()?.trim_matches(['[', ']']).to_owned(),
+            parsed.port_or_known_default().or(match parsed.scheme() {
+                "socks5" | "socks5h" => Some(1080),
+                _ => None,
+            })?,
+        ))
+    }) {
+        let kind = if scheme.starts_with("socks") {
+            "SOCKS port"
+        } else {
+            "port"
+        };
+        let connected = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        let text = format!(
+            "proxy {kind} {port}: {}",
+            if connected {
+                "accepts connections"
+            } else {
+                "not reachable"
+            }
+        );
+        lines.push(if connected {
+            Line::Info(text)
+        } else {
+            Line::Fail(text)
+        });
+    }
+    if !live {
+        return lines;
+    }
+    let api = std::env::var("AGENTSFLOW_TELEGRAM_API")
+        .ok()
+        .filter(|api| !api.trim().is_empty())
+        .unwrap_or_else(|| "https://api.telegram.org".into());
+    match crate::proxy::client(Some(url), Duration::from_secs(15)) {
+        Ok(client) => match client
+            .get(format!("{}/", api.trim_end_matches('/')))
+            .send()
+            .await
+        {
+            Ok(response) => lines.push(Line::Ok(format!(
+                "proxy {label}: Telegram reachable (HTTP {})",
+                response.status().as_u16()
+            ))),
+            Err(error) => lines.push(Line::Fail(format!(
+                "proxy {label}: Telegram not reachable: {}",
+                crate::proxy::describe_error(&error.without_url(), url)
+            ))),
+        },
+        Err(error) => lines.push(Line::Fail(format!("proxy: {error}"))),
+    }
+    lines
+}
+
+/// The outgoing webhooks of the report: each one's host, format and events, and
+/// with `--live` one test notification per destination. The URL is never shown.
+async fn notify_lines(
+    configs: &[crate::home::NotifyConfig],
+    live: bool,
+    policy: crate::notify::Policy,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let lang = crate::i18n::default_lang();
+    for (index, config) in configs.iter().enumerate() {
+        let target = match config.resolve() {
+            Ok(target) => target,
+            Err(error) => {
+                lines.push(Line::Fail(format!("уведомления #{}: {error:#}", index + 1)));
+                continue;
+            }
+        };
+        let what = format!(
+            "{} (формат {}, события {})",
+            target.host,
+            config.format,
+            config.events.join(",")
+        );
+        if !live {
+            lines.push(Line::Info(format!(
+                "уведомления: {what}; тестовое сообщение: doctor --live"
+            )));
+            continue;
+        }
+        let client = match crate::notify::client(policy) {
+            Ok(client) => client,
+            Err(error) => {
+                lines.push(Line::Fail(format!(
+                    "уведомления: {}: {error:#}",
+                    target.host
+                )));
+                continue;
+            }
+        };
+        let test = crate::notify::Notification::test(lang);
+        lines.push(
+            match crate::notify::deliver(&client, &target, &config.format, &test, policy).await {
+                Ok(code) => Line::Ok(format!("уведомления: {what}: доставлено (HTTP {code})")),
+                Err(failure) => {
+                    Line::Fail(format!("уведомления: {what}: не доставлено ({failure})"))
+                }
+            },
+        );
+    }
+    lines
+}
+
 pub async fn run(options: Options) -> bool {
     let mut lines = Vec::new();
+    let config = options
+        .home
+        .as_ref()
+        .and_then(|home| crate::home::Config::load(home).ok())
+        .map(|c| c.proxy)
+        .unwrap_or_default();
+    let env = std::env::var("AGENTSFLOW_PROXY").ok();
+    let proxy = crate::proxy::Settings::resolve(options.proxy.as_ref(), env.as_deref(), &config);
+    match &proxy {
+        Ok(settings) => lines.extend(proxy_lines(settings, options.live).await),
+        Err(error) => lines.push(Line::Fail(format!("proxy: {error:#}"))),
+    }
+    let agent_env = proxy
+        .as_ref()
+        .map(|settings| settings.agent_env(None))
+        .unwrap_or_default();
     let (git, _) = tool_line(
         "git",
         find_on_path(&["git", "git.exe"]),
@@ -255,6 +422,12 @@ pub async fn run(options: Options) -> bool {
             "не задан"
         },
     )));
+    let mut webhooks = home
+        .as_ref()
+        .map(|home| home.config.notify.clone())
+        .unwrap_or_default();
+    webhooks.extend(options.notify.iter().cloned());
+    lines.extend(notify_lines(&webhooks, options.live, crate::notify::Policy::ONCE).await);
     if options.live {
         println!(
             "Живой прогон: каждый агент получает одну короткую задачу, это тратит немного токенов."
@@ -269,7 +442,7 @@ pub async fn run(options: Options) -> bool {
                 effort: None,
                 bypass: false,
                 add_dirs: Vec::new(),
-                env: Vec::new(),
+                env: agent_env.clone(),
             })
             .await
             {
@@ -283,6 +456,7 @@ pub async fn run(options: Options) -> bool {
             match CodexSession::start(CodexOptions {
                 bin: codex_bin,
                 cwd: Some(dir.clone()),
+                env: agent_env.clone(),
                 ..CodexOptions::default()
             })
             .await
@@ -299,6 +473,7 @@ pub async fn run(options: Options) -> bool {
                 cwd: Some(dir.clone()),
                 mail: None,
                 diagnostic: Some(|line| crate::diag::diag("WARN", &format!("ACP: {line}"))),
+                env: agent_env.clone(),
             })
             .await
             {
@@ -325,6 +500,34 @@ mod tests {
         items.iter().map(|item| item.to_string()).collect()
     }
 
+    #[tokio::test]
+    async fn proxy_lines_are_masked_and_a_dead_proxy_is_reported() {
+        let none = proxy_lines(&crate::proxy::Settings::default(), true).await;
+        assert_eq!(none, [Line::Info("proxy: not configured".into())]);
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let url = format!("http://alice:hunter2@127.0.0.1:{port}");
+        let settings = crate::proxy::Settings::with_url(Some(&url)).unwrap();
+        let quiet = proxy_lines(&settings, false).await;
+        // Without `--live`: the address and the port, but no request.
+        assert_eq!(quiet.len(), 2);
+        assert!(matches!(&quiet[1], Line::Fail(t) if t.contains("not reachable")));
+        let live = proxy_lines(&settings, true).await;
+        let text: Vec<String> = live.iter().map(Line::render).collect();
+        let all = text.join("\n");
+        assert!(!all.contains("hunter2") && !all.contains("alice"), "{all}");
+        assert!(all.contains("http://***:***@127.0.0.1"), "{all}");
+        assert!(
+            live.iter()
+                .any(|line| matches!(line, Line::Fail(t) if t.contains("not reachable"))),
+            "{all}"
+        );
+        assert!(
+            !live.iter().any(|line| matches!(line, Line::Ok(_))),
+            "{all}"
+        );
+    }
     #[test]
     fn parses_options() {
         assert_eq!(
@@ -332,7 +535,9 @@ mod tests {
             Some(Options {
                 live: false,
                 codex_bin: None,
-                home: None
+                home: None,
+                proxy: None,
+                notify: Vec::new()
             })
         );
         assert_eq!(
@@ -340,7 +545,9 @@ mod tests {
             Some(Options {
                 live: true,
                 codex_bin: Some("x".into()),
-                home: None
+                home: None,
+                proxy: None,
+                notify: Vec::new()
             })
         );
         assert!(Options::parse(&args(&["--codex-bin"])).is_none());
@@ -421,5 +628,87 @@ mod tests {
         )
         .await;
         assert!(matches!(line, Line::Fail(text) if text.contains("boom")));
+    }
+
+    async fn hook(status: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let app = axum::Router::new().route(
+            "/hook/credential",
+            axum::routing::post(move |body: String| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().unwrap().push(body);
+                    axum::http::StatusCode::from_u16(status).unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hook/credential", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn live_check_sends_one_test_notification_per_destination() {
+        let (ok_url, ok_seen) = hook(200).await;
+        let (bad_url, bad_seen) = hook(404).await;
+        let configs = [
+            crate::home::NotifyConfig::from_flag(&ok_url),
+            crate::home::NotifyConfig::from_flag(&format!("slack={bad_url}")),
+            crate::home::NotifyConfig::from_flag("env:AGENTSFLOW_TEST_URL_NOT_SET_3"),
+        ];
+        let lines = notify_lines(&configs, true, crate::notify::Policy::ONCE).await;
+        assert_eq!(lines.len(), 3);
+        assert!(
+            matches!(&lines[0], Line::Ok(text) if text.contains("127.0.0.1") && text.contains("доставлено (HTTP 200)"))
+        );
+        assert!(
+            matches!(&lines[1], Line::Fail(text) if text.contains("не доставлено (HTTP 404)") && text.contains("slack"))
+        );
+        assert!(
+            matches!(&lines[2], Line::Fail(text) if text.contains("AGENTSFLOW_TEST_URL_NOT_SET_3"))
+        );
+        for line in &lines {
+            let shown = line.render();
+            assert!(
+                !shown.contains("credential") && !shown.contains("/hook"),
+                "{shown}"
+            );
+        }
+        // One try each (a 404 is final anyway), and the body is the test message.
+        let body: serde_json::Value = serde_json::from_str(&ok_seen.lock().unwrap()[0]).unwrap();
+        assert_eq!(body["event"], "test");
+        assert_eq!(ok_seen.lock().unwrap().len(), 1);
+        assert!(bad_seen.lock().unwrap()[0].contains("\"text\""));
+    }
+
+    #[tokio::test]
+    async fn without_live_nothing_is_sent() {
+        let (url, seen) = hook(200).await;
+        let lines = notify_lines(
+            &[crate::home::NotifyConfig::from_flag(&url)],
+            false,
+            crate::notify::Policy::ONCE,
+        )
+        .await;
+        assert!(
+            matches!(&lines[0], Line::Info(text) if text.contains("127.0.0.1") && text.contains("--live"))
+        );
+        assert!(!lines[0].render().contains("credential"));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(
+            Options::parse(&args(&[
+                "--home",
+                "h",
+                "--live",
+                "--notify",
+                "https://ntfy.sh/t"
+            ]))
+            .is_some_and(|o| o.notify.len() == 1 && o.live)
+        );
+        assert!(Options::parse(&args(&["--notify"])).is_none());
     }
 }

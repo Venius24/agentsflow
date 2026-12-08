@@ -130,11 +130,16 @@ impl RunEnv {
                 } else {
                     Vec::new()
                 },
-                env: if in_repo {
-                    let (key, value) = crate::projectmem::NO_AUTO_MEMORY;
-                    vec![(key.to_owned(), value.to_owned())]
-                } else {
-                    Vec::new()
+                env: {
+                    let mut env = if in_repo {
+                        let (key, value) = crate::projectmem::NO_AUTO_MEMORY;
+                        vec![(key.to_owned(), value.to_owned())]
+                    } else {
+                        Vec::new()
+                    };
+                    // The proxy installed at start; a department's own `proxy` decides for its agents.
+                    env.extend(crate::proxy::current().agent_env(member.proxy.as_ref()));
+                    env
                 },
             },
         )
@@ -227,44 +232,160 @@ struct Finished {
     history: Vec<StepRecord>,
 }
 
-/// Tells the owner which runs a restart of the server cut off: one message
-/// each up to three, one summary above that. The tasks are already marked
-/// stuck and can be put back with "ещё круг".
-fn restart_notice(hub: &Hub, interrupted: &[(String, String)]) {
+/// What a start of the server did with one run the previous server left
+/// going.
+#[derive(Clone, Debug, PartialEq)]
+enum Recovered {
+    /// Back in the queue; continues at `step` by itself.
+    Resumed { step: String },
+    /// Back in the queue; continues at `step` once the owner says so.
+    Held { step: String, why: String },
+    /// Nothing to continue from: the task is stuck, "Ещё круг" starts over.
+    Stuck { reason: String },
+}
+
+/// One run a restart cut off, for the owner's summary.
+#[derive(Clone, Debug)]
+struct Interrupted {
+    title: String,
+    department: String,
+    recovered: Recovered,
+}
+
+/// Decides what happens to a run that was going when the previous server
+/// stopped, from its journal and its department. Never fails: anything that
+/// cannot be read or trusted sends the task to the owner.
+fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered {
+    let run_dir = dept.run_dir(&task.id);
+    let restarted = "сервер перезапущен".to_owned();
+    let mut state = match crate::runstate::load(&run_dir) {
+        Ok(Some(state)) if state.task == task.id && !state.checkpoint.step.is_empty() => state,
+        Ok(Some(_)) => {
+            crate::server_diag!("журнал запуска задачи {} не подходит к ней", task.id);
+            let _ = crate::runstate::set_aside(&run_dir);
+            return Recovered::Stuck {
+                reason: format!("{restarted}, журнал запуска не подходит к задаче"),
+            };
+        }
+        // A run of an older server: there is nothing to continue from.
+        Ok(None) => return Recovered::Stuck { reason: restarted },
+        Err(error) => {
+            crate::server_diag!("журнал запуска задачи {} не прочитан: {error}", task.id);
+            if let Err(error) = crate::runstate::set_aside(&run_dir) {
+                crate::server_diag!("журнал запуска задачи {} не убран: {error}", task.id);
+            }
+            return Recovered::Stuck {
+                reason: format!("{restarted}, журнал запуска не прочитан ({error})"),
+            };
+        }
+    };
+    let step = state.checkpoint.step.clone();
+    let give_up = |reason: String| {
+        let _ = crate::runstate::clear(&run_dir);
+        Recovered::Stuck { reason }
+    };
+    let budget = work.budget_usd.unwrap_or(dept.limits.task_usd);
+    if work.cost_usd.max(state.usd) >= budget {
+        return give_up(format!("превышен бюджет задачи ${budget:.2}"));
+    }
+    if state.active_ms >= dept.limits.timeout_mins.saturating_mul(60_000) {
+        return give_up(format!("вышло время ({} мин)", dept.limits.timeout_mins));
+    }
+    let kind = dept.run_kind(work.small, work.fallback);
+    let mentor = state.mentor.as_deref().and_then(crate::mentor::preset);
+    let same = dept
+        .run_plan_with(&task.id, kind, mentor)
+        .is_ok_and(|plan| {
+            plan.spec.name == state.workflow
+                && plan.spec.step.iter().map(|s| &s.id).eq(state.steps.iter())
+        });
+    if !same {
+        return give_up(format!(
+            "{restarted}, а workflow отдела с тех пор изменился: продолжить с шага {step} нельзя"
+        ));
+    }
+    if !state.graceful {
+        state.interruptions += 1;
+    }
+    state.graceful = false;
+    let why = if dept.limits.on_restart == crate::department::OnRestart::Notify {
+        Some("отдел просит спрашивать (on_restart = \"notify\")")
+    } else if state.outward {
+        Some("на этом шаге уже было действие наружу")
+    } else if state.interruptions >= 2 {
+        Some("перезапуск обрывает этот шаг уже второй раз")
+    } else {
+        None
+    };
+    state.resume = Some(if why.is_some() {
+        crate::runstate::Pending::Hold
+    } else {
+        crate::runstate::Pending::Auto
+    });
+    if let Err(error) = crate::runstate::save(&run_dir, &state) {
+        crate::server_diag!("журнал запуска задачи {} не записан: {error}", task.id);
+        return Recovered::Stuck {
+            reason: format!("{restarted}, журнал запуска не записан ({error})"),
+        };
+    }
+    match why {
+        Some(why) => Recovered::Held {
+            step,
+            why: why.to_owned(),
+        },
+        None => Recovered::Resumed { step },
+    }
+}
+
+/// One message to the owner about every run a restart of the server cut
+/// off: which continue by themselves and which wait for a decision.
+fn restart_notice(hub: &Hub, interrupted: &[Interrupted]) {
     if interrupted.is_empty() {
         return;
     }
-    if interrupted.len() <= 3 {
-        for (title, department) in interrupted {
-            let _ = hub.send_mail(
-                AgentId::from(NOTICE_FROM),
-                AgentId::orchestrator(),
-                "Перезапуск оборвал запуск".into(),
-                format!(
-                    "Сервер перезапущен, запуск задачи «{title}» (отдел {department}) оборван. Задача ждёт: нажмите «Ещё круг», чтобы запустить заново."
-                ),
-                None,
-            );
+    let mut resumed = Vec::new();
+    let mut waiting = Vec::new();
+    for run in interrupted {
+        let (title, department) = (&run.title, &run.department);
+        match &run.recovered {
+            Recovered::Resumed { step } => {
+                resumed.push(format!("- «{title}» (отдел {department}), шаг {step}"));
+            }
+            Recovered::Held { step, why } => waiting.push(format!(
+                "- «{title}» (отдел {department}), шаг {step}: {why}. В карточке задачи: «Подождать ещё», «Перезапустить шаг» или «Остановить»."
+            )),
+            Recovered::Stuck { reason } => waiting.push(format!(
+                "- «{title}» (отдел {department}): {reason}. Задача ждёт: «Ещё круг» запускает заново."
+            )),
         }
-        return;
     }
-    let list: Vec<String> = interrupted
-        .iter()
-        .map(|(title, department)| format!("- «{title}» (отдел {department})"))
-        .collect();
+    let mut body = format!(
+        "Сервер перезапущен, шедших запусков: {}.",
+        interrupted.len()
+    );
+    if !resumed.is_empty() {
+        body.push_str(&format!(
+            "\n\nПродолжаются с прерванного шага ({}):\n{}",
+            resumed.len(),
+            resumed.join("\n")
+        ));
+    }
+    if !waiting.is_empty() {
+        body.push_str(&format!(
+            "\n\nЖдут вашего решения ({}):\n{}",
+            waiting.len(),
+            waiting.join("\n")
+        ));
+    }
     let _ = hub.send_mail(
         AgentId::from(NOTICE_FROM),
         AgentId::orchestrator(),
-        format!("Перезапуск оборвал {} запусков", interrupted.len()),
         format!(
-            "Сервер перезапущен, эти запуски оборваны:
-{}
-Задачи ждут: «Ещё круг» запускает заново.",
-            list.join(
-                "
-"
-            )
+            "Перезапуск сервера: продолжено {}, ждут решения {}",
+            resumed.len(),
+            waiting.len()
         ),
+        body,
         None,
     );
 }
@@ -291,29 +412,48 @@ impl Runs {
     pub fn start(hub: Hub, home: Home, ledger: Ledger, env: RunEnv) -> Self {
         let mut interrupted = Vec::new();
         for task in hub.tasks(true) {
-            let running = task
+            let Some(work) = task
                 .work
                 .as_ref()
-                .is_some_and(|work| work.state == WorkState::Running);
-            if running {
-                interrupted.push((
-                    task.title.clone(),
-                    task.work
-                        .as_ref()
-                        .map(|work| work.department.clone())
-                        .unwrap_or_default(),
-                ));
-                let _ = hub.update_work(AgentId::from(NOTICE_FROM), &task.id, |_, work| {
-                    work.state = WorkState::Stuck;
-                    work.stuck_reason = Some("сервер перезапущен".into());
-                    if let Some(run) = work.runs.last_mut().filter(|run| run.finished_ms.is_none())
-                    {
-                        run.finished_ms = Some(now_ms());
-                        run.outcome = "interrupted".into();
+                .filter(|work| work.state == WorkState::Running)
+            else {
+                continue;
+            };
+            let recovered = match home.departments.get(&work.department) {
+                Some(dept) => recover(dept, &task, work),
+                None => Recovered::Stuck {
+                    reason: "сервер перезапущен".into(),
+                },
+            };
+            let now = now_ms();
+            let _ = hub.update_work(AgentId::from(NOTICE_FROM), &task.id, |_, work| {
+                match &recovered {
+                    Recovered::Stuck { reason } => {
+                        work.state = WorkState::Stuck;
+                        work.stuck_reason = Some(reason.clone());
                     }
-                    Ok(())
-                });
-            }
+                    Recovered::Resumed { .. } | Recovered::Held { .. } => {
+                        work.state = WorkState::Queued;
+                        work.stuck_reason = None;
+                    }
+                }
+                work.silent_since_ms = None;
+                work.interrupted_step = None;
+                if let Some(run) = work.runs.last_mut().filter(|run| run.finished_ms.is_none()) {
+                    run.finished_ms = Some(now);
+                    run.outcome = "interrupted".into();
+                }
+                Ok(())
+            });
+            crate::diag::diag(
+                "INFO",
+                &format!("после перезапуска задача {}: {recovered:?}", task.id),
+            );
+            interrupted.push(Interrupted {
+                title: task.title.clone(),
+                department: work.department.clone(),
+                recovered,
+            });
         }
         restart_notice(&hub, &interrupted);
         let runs_state_dir = home.state_dir();
@@ -1319,6 +1459,10 @@ struct Active {
     restart: Rc<watch::Sender<u64>>,
     /// What the run was silent about last, for the summary if it is stopped.
     silence: Option<stall::Silence>,
+    /// The run's journal in its folder, for a restart of the server.
+    journal: Rc<crate::runstate::Journal>,
+    /// Continued after a restart, the step waits for the owner's decision.
+    held: bool,
 }
 
 struct Engine {
@@ -1403,7 +1547,12 @@ impl Engine {
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 },
-                _ = tick.tick() => {}
+                _ = tick.tick() => {
+                    // Active time reaches the journal even when nothing happens.
+                    for active in self.active.values() {
+                        active.journal.save();
+                    }
+                }
                 _ = watch_tick.tick() => {
                     self.check_stalls();
                     self.poll_sources();
@@ -1428,6 +1577,7 @@ impl Engine {
                 .find(|(_, active)| active.run_id == envelope.session);
             if let Some((task, active)) = found {
                 active.tracker.step_started(step, at);
+                active.journal.set_outward(active.tracker.external());
                 let waits = active.mail_steps.contains(step);
                 active.tracker.waiting_for_owner(waits);
                 let task = task.clone();
@@ -1447,6 +1597,9 @@ impl Engine {
         };
         let was_silent = active.tracker.is_silent();
         active.tracker.observe(envelope);
+        // The same outward detection as for a silent step decides whether a
+        // restart of the server may continue this step by itself.
+        active.journal.set_outward(active.tracker.external());
         if was_silent {
             self.clear_silent(&task);
         }
@@ -1480,7 +1633,9 @@ impl Engine {
                 continue;
             };
             active.silence = Some(silence.clone());
-            let restart = active.on_stall == OnStall::Restart && active.tracker.may_restart();
+            let held = active.held;
+            let restart =
+                !held && active.on_stall == OnStall::Restart && active.tracker.may_restart();
             if restart {
                 active.tracker.restarted(now);
                 active.restart.send_modify(|count| *count += 1);
@@ -1514,6 +1669,16 @@ impl Engine {
                 work.silent_since_ms = Some(silence.since_ms);
                 Ok(())
             });
+            if held {
+                // Asked again after "wait more": the run still waits.
+                self.notify(
+                    "Запуск ждёт решения",
+                    format!(
+                        "Задача «{title}»: запуск прерван перезапуском сервера на шаге {step} и ждёт вашего решения. Что делать с запуском?"
+                    ),
+                );
+                continue;
+            }
             let why = if silence.external {
                 "На этом шаге уже было действие наружу, поэтому сам я его не перезапускаю."
             } else {
@@ -1549,6 +1714,16 @@ impl Engine {
         {
             active.tracker.restarted(now);
             active.restart.send_modify(|count| *count += 1);
+            if active.held {
+                // The run cut off by a restart goes on: its time counts again.
+                active.held = false;
+                active.journal.go();
+                active.journal.save();
+                let _ = self.hub.update_work(Self::by(), task, |_, work| {
+                    work.interrupted_step = None;
+                    Ok(())
+                });
+            }
             self.clear_silent(task);
         }
     }
@@ -1914,6 +2089,9 @@ impl Engine {
         });
         let (task, run, department) =
             (meta.task.clone(), meta.run.clone(), meta.department.clone());
+        if let Some(active) = self.active.get(&task) {
+            active.journal.spent(usd, input, output);
+        }
         let updated = self.hub.update_work(Self::by(), &task, |_, work| {
             work.cost_usd += usd;
             work.input_tokens += input;
@@ -2094,28 +2272,125 @@ impl Engine {
             &project,
         );
         std::fs::write(run_dir.join("brief.md"), &text)?;
-        let mentor = crate::mentor::load(&home.root);
+        // A run a restart of the server cut off continues from its journal.
+        let saved = match crate::runstate::load(&run_dir) {
+            Ok(Some(state)) if state.resume.is_some() && state.task == task.id => Some(state),
+            Ok(_) => None,
+            Err(error) => {
+                crate::server_diag!("журнал запуска задачи {} не прочитан: {error}", task.id);
+                None
+            }
+        };
+        let mentor = match &saved {
+            Some(state) => state.mentor.as_deref().and_then(crate::mentor::preset),
+            None => crate::mentor::load(&home.root),
+        };
         if let Some(preset) = mentor.filter(|_| kind != RunKind::Small) {
             crate::diag::diag(
                 "INFO",
                 &format!("запуск {run_id}: наставник {}", preset.title),
             );
         }
+        if let Some(proxy) = &dept.proxy {
+            for secret in proxy.secrets() {
+                crate::diag::add_secret(secret);
+            }
+        }
         let mut plan = dept.run_plan_with(&task.id, kind, mentor)?;
         for member in &mut plan.team.members {
             member.repos = project.repos.clone();
             member.workdir = project.worktree.clone();
+            member.proxy = dept.proxy.clone();
         }
         plan.spec.bind("brief", text);
         for file in [REQUEST_FILE, QUESTIONS_FILE] {
             let _ = std::fs::remove_file(run_dir.join(file));
             plan.spec.halt_on(run_dir.join(file));
         }
+        let steps: Vec<String> = plan.spec.step.iter().map(|step| step.id.clone()).collect();
+        if let Some(state) = &saved
+            && !(state.workflow == plan.spec.name
+                && state.steps == steps
+                && steps.contains(&state.checkpoint.step))
+        {
+            // Changed since the restart: not continued, and not started over
+            // behind the owner's back either. "Ещё круг" starts it afresh.
+            let _ = crate::runstate::clear(&run_dir);
+            anyhow::bail!(
+                "workflow отдела изменился после перезапуска сервера, продолжить с шага {} нельзя",
+                state.checkpoint.step
+            );
+        }
         let started_ms = now_ms();
+        let sessions = plan
+            .team
+            .members
+            .iter()
+            .map(|member| member.id.to_string())
+            .collect();
+        let resume = saved.as_ref().map(|state| workflow::Resume {
+            checkpoint: state.checkpoint.clone(),
+            hold: state.resume == Some(crate::runstate::Pending::Hold),
+        });
+        let hold = resume.as_ref().is_some_and(|resume| resume.hold);
+        let state = match saved {
+            Some(state) => crate::runstate::RunState {
+                run: run_id.clone(),
+                sessions,
+                resume: None,
+                graceful: false,
+                ..state
+            },
+            None => crate::runstate::RunState {
+                task: task.id.clone(),
+                department: dept.id.clone(),
+                run: run_id.clone(),
+                workflow: plan.spec.name.clone(),
+                checkpoint: workflow::Checkpoint {
+                    step: steps.first().cloned().unwrap_or_default(),
+                    ..Default::default()
+                },
+                steps,
+                usd: work.cost_usd,
+                input_tokens: work.input_tokens,
+                output_tokens: work.output_tokens,
+                mentor: mentor
+                    .filter(|_| kind != RunKind::Small)
+                    .map(|preset| preset.id.to_owned()),
+                started_ms,
+                sessions,
+                ..Default::default()
+            },
+        };
+        let held_step = hold.then(|| state.checkpoint.step.clone());
+        let outward = state.outward;
+        // Only the time the run was actually going counts against the timeout.
+        let timeout = Duration::from_secs(dept.limits.timeout_mins * 60)
+            .saturating_sub(Duration::from_millis(state.active_ms));
+        let journal = crate::runstate::Journal::new(run_dir.clone(), state, !hold);
+        journal.save();
+        if let Some(resume) = &resume {
+            crate::diag::diag(
+                "INFO",
+                &format!(
+                    "запуск {run_id}: продолжение задачи {} с шага {}{}",
+                    task.id,
+                    resume.checkpoint.step,
+                    if hold {
+                        ", ждёт решения"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
         self.hub
             .update_work(Self::by(), &task.id, |_, work| {
                 work.state = WorkState::Running;
                 work.stuck_reason = None;
+                // A held run is a silent one: its card has the three choices.
+                work.silent_since_ms = held_step.as_ref().map(|_| started_ms);
+                work.interrupted_step = held_step.clone();
                 work.runs.push(RunRef {
                     id: run_id.clone(),
                     started_ms,
@@ -2147,6 +2422,10 @@ impl Engine {
         let reason = Rc::new(Cell::new(None));
         let (restart_tx, restart_rx) = watch::channel(0u64);
         let (unit_ms, _) = self.env.stall_clock();
+        let mut tracker = stall::Tracker::new(started_ms);
+        if let Some(step) = &held_step {
+            tracker.hold(step, outward, started_ms);
+        }
         self.active.insert(
             task.id.clone(),
             Active {
@@ -2157,7 +2436,7 @@ impl Engine {
                 doers,
                 can_fall_back: kind == RunKind::Full && dept.can_fall_back(),
                 run_id: run_id.clone(),
-                tracker: stall::Tracker::new(started_ms),
+                tracker,
                 policy: stall::Policy {
                     stall_ms: dept.limits.stall_after_mins() * unit_ms,
                     tool_stall_ms: dept.limits.tool_stall_after_mins() * unit_ms,
@@ -2173,6 +2452,8 @@ impl Engine {
                     .collect(),
                 restart: Rc::new(restart_tx),
                 silence: None,
+                journal: journal.clone(),
+                held: hold,
             },
         );
         self.shared.lock().unwrap().running.insert(
@@ -2187,7 +2468,6 @@ impl Engine {
         let hub = self.hub.clone();
         let tx = self.tx.clone();
         let env = self.env.clone();
-        let timeout = Duration::from_secs(dept.limits.timeout_mins * 60);
         let task_id = task.id.clone();
         let task_text = format!("{}\n\n{}", task.title, task.description);
         tokio::task::spawn_local(async move {
@@ -2201,13 +2481,24 @@ impl Engine {
             let timer = {
                 let stop = stop.clone();
                 let reason = reason.clone();
+                let mut released = hold.then(|| restart_rx.clone());
                 tokio::task::spawn_local(async move {
+                    // A held run starts its clock when the owner lets it go.
+                    if let Some(released) = &mut released
+                        && released.changed().await.is_err()
+                    {
+                        return;
+                    }
                     tokio::time::sleep(timeout).await;
                     if reason.get().is_none() {
                         reason.set(Some(StopReason::Timeout));
                     }
                     let _ = stop.send(true);
                 })
+            };
+            let checkpoint: workflow::OnCheckpoint = {
+                let journal = journal.clone();
+                Rc::new(move |checkpoint: &workflow::Checkpoint| journal.checkpoint(checkpoint))
             };
             let (result, history) = workflow::execute_supervised(
                 &hub,
@@ -2218,6 +2509,8 @@ impl Engine {
                 stop_rx,
                 Some(workflow::Supervisor {
                     restart: restart_rx,
+                    resume,
+                    checkpoint: Some(checkpoint),
                 }),
             )
             .await;
@@ -2285,6 +2578,19 @@ impl Engine {
         };
         self.agents.retain(|_, meta| meta.task != finished.task);
         self.shared.lock().unwrap().running.remove(&finished.task);
+        if finished.result.is_err() && active.reason.get() == Some(StopReason::Shutdown) {
+            // A graceful stop of the server: the task stays "running" with
+            // its journal, and the next start continues it like after a crash.
+            active.journal.stopped_gracefully();
+            return;
+        }
+        active.journal.clear();
+        if active.held {
+            let _ = self.hub.update_work(Self::by(), &finished.task, |_, work| {
+                work.interrupted_step = None;
+                Ok(())
+            });
+        }
         let home = self.home();
         let now = now_ms();
         let task = finished.task.clone();
@@ -2466,6 +2772,10 @@ impl Engine {
                     ),
                     Some(StopReason::Month) => "кончился месячный лимит отдела".to_owned(),
                     Some(StopReason::Shutdown) => "сервер остановлен".to_owned(),
+                    Some(StopReason::Stalled) if active.held => format!(
+                        "прерван перезапуском сервера на шаге {}, остановлено вами",
+                        active.journal.state.borrow().checkpoint.step
+                    ),
                     Some(StopReason::Stalled) => match &active.silence {
                         Some(silence) => format!(
                             "молчал {} мин на шаге {} (последнее: {}), остановлено вами",
@@ -3569,13 +3879,19 @@ mod tests {
             .block_on(tokio::task::LocalSet::new().run_until(async {
                 let _runs = Runs::start(hub.clone(), home, Ledger::memory(), RunEnv::default());
             }));
-        let notices: Vec<_> = hub
-            .mail_all()
-            .into_iter()
-            .filter(|m| m.subject == "Перезапуск оборвал запуск")
-            .collect();
-        assert_eq!(notices.len(), 2, "one message each up to three");
-        assert!(notices.iter().all(|m| m.body.contains("Ещё круг")));
+        // No journal (a run of an older server): nothing to continue from.
+        let notices = restart_mails(&hub);
+        assert_eq!(notices.len(), 1, "one summary for the restart");
+        assert_eq!(
+            notices[0].subject,
+            "Перезапуск сервера: продолжено 0, ждут решения 2"
+        );
+        assert!(notices[0].body.contains("«Ещё круг» запускает заново"));
+        assert!(
+            notices[0]
+                .body
+                .contains("«задача 1» (отдел pr): сервер перезапущен")
+        );
         for task in hub.tasks(true) {
             let work = task.work.unwrap();
             assert_eq!(work.state, WorkState::Stuck);
@@ -3587,16 +3903,555 @@ mod tests {
     #[test]
     fn many_cut_off_runs_come_as_one_summary() {
         let hub = Hub::new();
-        let list: Vec<(String, String)> = (0..5)
-            .map(|n| (format!("задача {n}"), "pr".into()))
+        let list: Vec<Interrupted> = (0..5)
+            .map(|n| Interrupted {
+                title: format!("задача {n}"),
+                department: "pr".into(),
+                recovered: if n % 2 == 0 {
+                    Recovered::Resumed { step: "do".into() }
+                } else {
+                    Recovered::Held {
+                        step: "review".into(),
+                        why: "на этом шаге уже было действие наружу".into(),
+                    }
+                },
+            })
             .collect();
         restart_notice(&hub, &list);
         let mails = hub.mail_all();
         assert_eq!(mails.len(), 1);
-        assert_eq!(mails[0].subject, "Перезапуск оборвал 5 запусков");
+        assert_eq!(
+            mails[0].subject,
+            "Перезапуск сервера: продолжено 3, ждут решения 2"
+        );
         assert!(mails[0].body.contains("задача 4"));
+        assert!(
+            mails[0]
+                .body
+                .contains("Продолжаются с прерванного шага (3)")
+        );
+        assert!(mails[0].body.contains("Ждут вашего решения (2)"));
         restart_notice(&hub, &[]);
         assert_eq!(hub.mail_all().len(), 1);
+    }
+
+    /// Every prompt an agent of a run got: (member id, prompt).
+    type Prompts = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
+    /// Records the prompts of the agent it wraps.
+    struct Recorder<A> {
+        inner: A,
+        who: String,
+        log: Prompts,
+    }
+
+    impl<A: agentsflow_adapters::Agent> agentsflow_adapters::Agent for Recorder<A> {
+        async fn send(&mut self, prompt: &str) -> anyhow::Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.who.clone(), prompt.to_owned()));
+            self.inner.send(prompt).await
+        }
+        async fn next_events(&mut self) -> anyhow::Result<Vec<Event>> {
+            self.inner.next_events().await
+        }
+        async fn respond(&mut self, id: &str, allow: bool) -> anyhow::Result<()> {
+            self.inner.respond(id, allow).await
+        }
+        fn interrupter(&self) -> agentsflow_adapters::Interrupter {
+            self.inner.interrupter()
+        }
+        async fn shutdown(self) -> anyhow::Result<()> {
+            self.inner.shutdown().await
+        }
+    }
+
+    /// The doer writes the post; the reviewer approves, or says nothing at
+    /// all when `reviewer_hangs`. Every prompt is recorded.
+    fn recording(reviewer_hangs: bool) -> (RunEnv, Prompts) {
+        let log: Prompts = std::sync::Arc::default();
+        let seen = log.clone();
+        let env = RunEnv {
+            codex_bin: None,
+            gh: None,
+            stall_clock: None,
+            spawner: Some(Rc::new(move |hub, member, dir| {
+                let dir = dir.to_path_buf();
+                let log = seen.clone();
+                let who = member.id.to_string();
+                let doer = member.roles.iter().any(|r| r == "doer");
+                crate::hub::spawn(hub.clone(), member.id.clone(), true, move || {
+                    let (dir, log, who) = (dir.clone(), log.clone(), who.clone());
+                    async move {
+                        let inner = if doer {
+                            Either::Works(Scripted::new(&["write:Готовый пост"], Some(0.1), &dir))
+                        } else if reviewer_hangs {
+                            Either::Silent(Silent::new(10, false))
+                        } else {
+                            Either::Works(Scripted::new(&["VERDICT: APPROVED"], Some(0.1), &dir))
+                        };
+                        Ok(Recorder { inner, who, log })
+                    }
+                })
+            })),
+        };
+        (env, log)
+    }
+
+    fn block_on(future: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(future));
+    }
+
+    fn run_dir(dir: &Path, task: &str) -> PathBuf {
+        dir.join("departments/pr/runs").join(task)
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..800 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn restart_mails(hub: &Hub) -> Vec<crate::hub::MailMsg> {
+        hub.mail_all()
+            .into_iter()
+            .filter(|m| m.subject.starts_with("Перезапуск сервера"))
+            .collect()
+    }
+
+    /// A task the previous server left running at step `review` of SAMPLE,
+    /// with `do` finished; `edit` changes its journal.
+    fn interrupted(
+        hub: &Hub,
+        home: &Home,
+        title: &str,
+        edit: impl FnOnce(&mut crate::runstate::RunState),
+    ) -> String {
+        let work = WorkInfo {
+            department: "pr".into(),
+            state: WorkState::Running,
+            cost_usd: 0.5,
+            runs: vec![RunRef {
+                id: "old".into(),
+                started_ms: 1,
+                finished_ms: None,
+                outcome: String::new(),
+                cost_usd: 0.5,
+            }],
+            ..Default::default()
+        };
+        let task = hub
+            .create_work(AgentId::from("owner"), title, "x".into(), work)
+            .unwrap();
+        let dept = &home.departments["pr"];
+        let plan = dept.run_plan_with(&task.id, RunKind::Full, None).unwrap();
+        let writer = plan.team.members[0].id.clone();
+        let mut state = crate::runstate::RunState {
+            task: task.id.clone(),
+            department: "pr".into(),
+            run: "old".into(),
+            workflow: plan.spec.name.clone(),
+            steps: plan.spec.step.iter().map(|s| s.id.clone()).collect(),
+            checkpoint: workflow::Checkpoint {
+                step: "review".into(),
+                count: 1,
+                loops: HashMap::new(),
+                history: vec![StepRecord {
+                    step: "do".into(),
+                    agent: writer,
+                    output: "ЧЕРНОВИК-ИЗ-ЖУРНАЛА".into(),
+                }],
+            },
+            usd: 0.5,
+            active_ms: 5_000,
+            ..Default::default()
+        };
+        edit(&mut state);
+        crate::runstate::save(&run_dir(&home.root, &task.id), &state).unwrap();
+        task.id
+    }
+
+    #[test]
+    fn a_run_cut_off_by_a_crash_continues_at_the_interrupted_step() {
+        let dir = temp();
+        let hub = Hub::new();
+        let (hanging, first) = recording(true);
+        let mut task_id = String::new();
+        // The first server: `do` finishes, then the server dies during review.
+        block_on(async {
+            let runs = Runs::start(
+                hub.clone(),
+                home_with(&dir, crate::department::tests::SAMPLE),
+                Ledger::memory(),
+                hanging,
+            );
+            let task = runs
+                .create(
+                    AgentId::from("owner"),
+                    NewWork {
+                        title: "Пост".into(),
+                        text: "Анонс".into(),
+                        department: "pr".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            task_id = task.id.clone();
+            let folder = run_dir(&dir, &task.id);
+            wait_until("the review step in the journal", || {
+                crate::runstate::load(&folder)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.checkpoint.step == "review")
+            })
+            .await;
+            wait_until("the reviewer's prompt", || first.lock().unwrap().len() == 2).await;
+        });
+        // The runtime is gone without a graceful stop: that is the crash.
+        let saved = crate::runstate::load(&run_dir(&dir, &task_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.checkpoint.history.len(), 1);
+        assert!(!saved.graceful && !saved.outward);
+        assert!(saved.usd > 0.0, "spend is in the journal");
+        let spent_before = hub.task(&task_id).unwrap().work.unwrap().cost_usd;
+        // The second server.
+        let (working, second) = recording(false);
+        block_on(async {
+            let _runs = Runs::start(
+                hub.clone(),
+                Home::load(&dir).unwrap(),
+                Ledger::memory(),
+                working,
+            );
+            let done = wait_state(&hub, &task_id, WorkState::Review).await;
+            let work = done.work.unwrap();
+            assert_eq!(work.result_summary, "Готовый пост");
+            assert!(
+                (work.cost_usd - (spent_before + 0.1)).abs() < 1e-9,
+                "spend carries over: {} after {spent_before}",
+                work.cost_usd
+            );
+            let outcomes: Vec<_> = work.runs.iter().map(|r| r.outcome.as_str()).collect();
+            assert_eq!(outcomes, ["interrupted", "finished"]);
+        });
+        let prompts = second.lock().unwrap().clone();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "only the interrupted step runs: {prompts:?}"
+        );
+        let (who, prompt) = &prompts[0];
+        assert!(who.contains("critic"), "{who}");
+        assert!(
+            prompt.contains("записал result.md"),
+            "the doer's output: {prompt}"
+        );
+        assert!(prompt.contains("сервер перезапустился"), "{prompt}");
+        let mails = restart_mails(&hub);
+        assert_eq!(mails.len(), 1, "one summary");
+        assert_eq!(
+            mails[0].subject,
+            "Перезапуск сервера: продолжено 1, ждут решения 0"
+        );
+        assert!(
+            mails[0].body.contains("«Пост» (отдел pr), шаг review"),
+            "{}",
+            mails[0].body
+        );
+        assert!(
+            crate::runstate::load(&run_dir(&dir, &task_id))
+                .unwrap()
+                .is_none(),
+            "the journal is removed when the run ends"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn earlier_outputs_come_from_the_journal_and_time_and_spend_carry_over() {
+        let dir = temp();
+        let home = home_with(&dir, crate::department::tests::SAMPLE);
+        let hub = Hub::new();
+        let id = interrupted(&hub, &home, "Пост", |_| {});
+        let (env, log) = recording(true);
+        block_on(async {
+            let runs = Runs::start(hub.clone(), home, Ledger::memory(), env);
+            wait_until("the review prompt", || !log.lock().unwrap().is_empty()).await;
+            let prompt = log.lock().unwrap()[0].1.clone();
+            assert!(prompt.contains("ЧЕРНОВИК-ИЗ-ЖУРНАЛА"), "{prompt}");
+            wait_until("spend and time in the journal", || {
+                crate::runstate::load(&run_dir(&dir, &id))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.run != "old" && s.active_ms >= 5_000 && s.usd >= 0.5)
+            })
+            .await;
+            let state = crate::runstate::load(&run_dir(&dir, &id)).unwrap().unwrap();
+            assert_eq!(state.resume, None, "consumed by the launch");
+            assert_eq!(state.interruptions, 1);
+            assert!(runs.stop(&id));
+            wait_state(&hub, &id, WorkState::Stuck).await;
+        });
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .all(|(who, _)| !who.contains("writer"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_outward_action_or_a_second_cut_holds_the_run_for_the_owner() {
+        let dir = temp();
+        let three = crate::department::tests::SAMPLE.replace(
+            "[limits]",
+            "max_parallel = 3
+
+[limits]",
+        );
+        let home = home_with(&dir, &three);
+        let hub = Hub::new();
+        let outward = interrupted(&hub, &home, "Наружу", |s| s.outward = true);
+        let twice = interrupted(&hub, &home, "Дважды", |s| s.interruptions = 1);
+        // A planned stop does not count as a cut.
+        let planned = interrupted(&hub, &home, "Плановый", |s| {
+            s.interruptions = 1;
+            s.graceful = true;
+        });
+        let (env, log) = recording(false);
+        block_on(async {
+            let runs = Runs::start(hub.clone(), home, Ledger::memory(), env);
+            wait_state(&hub, &planned, WorkState::Review).await;
+            for id in [&outward, &twice] {
+                let task = wait_state(&hub, id, WorkState::Running).await;
+                let work = task.work.unwrap();
+                assert!(
+                    work.silent_since_ms.is_some(),
+                    "the card has the three choices"
+                );
+                assert_eq!(work.interrupted_step.as_deref(), Some("review"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                log.lock().unwrap().len(),
+                1,
+                "held runs ask nothing of agents"
+            );
+            // "Wait more" keeps it held; "restart the step" lets it go.
+            assert!(runs.wait_more(&outward));
+            wait_until("the wait", || {
+                hub.task(&outward)
+                    .unwrap()
+                    .work
+                    .unwrap()
+                    .silent_since_ms
+                    .is_none()
+            })
+            .await;
+            assert_eq!(log.lock().unwrap().len(), 1);
+            assert!(
+                !runs.restart_step(&outward),
+                "not silent while waiting more"
+            );
+            // "Stop" ends the second one: no journal, stuck for "Ещё круг".
+            assert!(runs.stop_silent(&twice));
+            let stuck = wait_state(&hub, &twice, WorkState::Stuck)
+                .await
+                .work
+                .unwrap();
+            assert!(
+                stuck
+                    .stuck_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("прерван перезапуском"),
+                "{:?}",
+                stuck.stuck_reason
+            );
+            assert!(stuck.interrupted_step.is_none());
+            assert!(
+                crate::runstate::load(&run_dir(&dir, &twice))
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let mails = restart_mails(&hub);
+        assert_eq!(mails.len(), 1);
+        assert_eq!(
+            mails[0].subject,
+            "Перезапуск сервера: продолжено 1, ждут решения 2"
+        );
+        let body = &mails[0].body;
+        assert!(
+            body.contains("«Наружу» (отдел pr), шаг review: на этом шаге уже было действие наружу"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "«Дважды» (отдел pr), шаг review: перезапуск обрывает этот шаг уже второй раз"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("«Перезапустить шаг»"), "{body}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_owner_lets_a_held_run_go_on() {
+        let department = crate::department::tests::SAMPLE
+            .replace("[limits]\n", "[limits]\non_restart = \"notify\"\n");
+        let dir = temp();
+        let home = home_with(&dir, &department);
+        let hub = Hub::new();
+        let id = interrupted(&hub, &home, "Спросить", |_| {});
+        let (env, log) = recording(false);
+        block_on(async {
+            let runs = Runs::start(hub.clone(), home, Ledger::memory(), env);
+            wait_state(&hub, &id, WorkState::Running).await;
+            wait_until("the held card", || {
+                hub.task(&id)
+                    .unwrap()
+                    .work
+                    .unwrap()
+                    .interrupted_step
+                    .is_some()
+            })
+            .await;
+            assert!(runs.restart_step(&id));
+            let done = wait_state(&hub, &id, WorkState::Review).await.work.unwrap();
+            assert!(done.interrupted_step.is_none() && done.silent_since_ms.is_none());
+        });
+        let prompts = log.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].1.contains("ЧЕРНОВИК-ИЗ-ЖУРНАЛА"));
+        let mails = restart_mails(&hub);
+        assert_eq!(mails.len(), 1);
+        assert!(
+            mails[0].body.contains("on_restart = \"notify\""),
+            "{}",
+            mails[0].body
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_journal_or_a_spent_budget_goes_to_the_owner() {
+        let dir = temp();
+        let home = home_with(&dir, crate::department::tests::SAMPLE);
+        let hub = Hub::new();
+        let broken = interrupted(&hub, &home, "Сломан", |_| {});
+        let folder = run_dir(&dir, &broken);
+        // Half-written: the server died in the middle of an old-style write.
+        std::fs::write(
+            folder.join(crate::runstate::FILE),
+            b"{\"version\":1,\"task\":\"",
+        )
+        .unwrap();
+        let spent = interrupted(&hub, &home, "Дорого", |s| s.usd = 2.6);
+        let late = interrupted(&hub, &home, "Поздно", |s| s.active_ms = 60 * 60_000);
+        let fine = interrupted(&hub, &home, "Цел", |_| {});
+        let (env, _) = recording(false);
+        block_on(async {
+            let _runs = Runs::start(hub.clone(), home, Ledger::memory(), env);
+            // The gateway goes on: the sound run continues.
+            wait_state(&hub, &fine, WorkState::Review).await;
+        });
+        let reason = |id: &str| hub.task(id).unwrap().work.unwrap().stuck_reason.unwrap();
+        assert_eq!(
+            hub.task(&broken).unwrap().work.unwrap().state,
+            WorkState::Stuck
+        );
+        assert!(
+            reason(&broken).contains("журнал запуска не прочитан"),
+            "{}",
+            reason(&broken)
+        );
+        assert!(folder.join(crate::runstate::BROKEN).is_file(), "kept aside");
+        assert!(!folder.join(crate::runstate::FILE).exists());
+        assert_eq!(reason(&spent), "превышен бюджет задачи $2.50");
+        assert_eq!(reason(&late), "вышло время (60 мин)");
+        let mails = restart_mails(&hub);
+        assert_eq!(mails.len(), 1);
+        assert_eq!(
+            mails[0].subject,
+            "Перезапуск сервера: продолжено 1, ждут решения 3"
+        );
+        assert!(
+            mails[0]
+                .body
+                .contains("«Сломан» (отдел pr): сервер перезапущен, журнал запуска не прочитан")
+        );
+        assert!(mails[0].body.contains("«Ещё круг» запускает заново"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_graceful_stop_keeps_the_journal_and_the_next_start_continues() {
+        let dir = temp();
+        let hub = Hub::new();
+        let (hanging, _) = recording(true);
+        let mut id = String::new();
+        block_on(async {
+            let runs = Runs::start(
+                hub.clone(),
+                home_with(&dir, crate::department::tests::SAMPLE),
+                Ledger::memory(),
+                hanging,
+            );
+            id = runs
+                .create(
+                    AgentId::from("owner"),
+                    NewWork {
+                        title: "Пост".into(),
+                        text: "Анонс".into(),
+                        department: "pr".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .id;
+            let folder = run_dir(&dir, &id);
+            wait_until("the review step", || {
+                crate::runstate::load(&folder)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.checkpoint.step == "review")
+            })
+            .await;
+            runs.shutdown().await;
+        });
+        let work = hub.task(&id).unwrap().work.unwrap();
+        assert_eq!(work.state, WorkState::Running, "left for the next start");
+        let saved = crate::runstate::load(&run_dir(&dir, &id)).unwrap().unwrap();
+        assert!(saved.graceful);
+        assert_eq!(saved.checkpoint.step, "review");
+        let (working, log) = recording(false);
+        block_on(async {
+            let _runs = Runs::start(
+                hub.clone(),
+                Home::load(&dir).unwrap(),
+                Ledger::memory(),
+                working,
+            );
+            wait_state(&hub, &id, WorkState::Review).await;
+        });
+        assert_eq!(log.lock().unwrap().len(), 1, "only the review runs again");
+        assert_eq!(
+            restart_mails(&hub)[0].subject,
+            "Перезапуск сервера: продолжено 1, ждут решения 0"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const EVENT_DEPARTMENT_SUFFIX: &str = r#"

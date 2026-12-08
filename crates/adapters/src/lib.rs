@@ -11,6 +11,11 @@ use std::rc::Rc;
 /// Agents do not inherit this variable of the gateway.
 pub const TELEGRAM_TOKEN_VAR: &str = "AGENTSFLOW_TELEGRAM_TOKEN";
 
+/// The gateway's own proxy setting, which may hold a password. An agent gets
+/// the proxy only through the usual `HTTPS_PROXY` variables, and only when the
+/// owner allows it.
+pub const PROXY_VAR: &str = "AGENTSFLOW_PROXY";
+
 /// Nor do they inherit the gateway's GitHub tokens: pushing a branch, opening
 /// a pull request and commenting is done by the gateway, after the owner's
 /// rules, not by an agent that has read text from outside.
@@ -25,6 +30,17 @@ pub const GITHUB_TOKEN_VARS: [&str; 4] = [
 /// Claude's `--thinking-display` is an undocumented flag, and a CLI that
 /// drops it would refuse to start.
 pub const THINKING_VAR: &str = "AGENTSFLOW_THINKING";
+
+/// Variables that point an agent's own network calls through a proxy. The
+/// gateway builds the pairs (see `proxy.rs` there); the adapters only pass
+/// them on, and none of them is ever printed.
+pub type EnvPairs = Vec<(String, String)>;
+
+/// `Debug` for options that carry environment pairs: names only, because a
+/// value may be a proxy address with a password.
+pub(crate) fn env_names(env: &[(String, String)]) -> Vec<&str> {
+    env.iter().map(|(name, _)| name.as_str()).collect()
+}
 
 pub fn stream_enabled() -> bool {
     !matches!(
@@ -97,4 +113,24 @@ pub trait Agent {
         self.interrupter().interrupt()
     }
     async fn shutdown(self) -> Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn debug_of_options_shows_environment_names_not_values() {
+        let env = vec![("HTTPS_PROXY".to_owned(), "http://u:s3cret@h:1".to_owned())];
+        let claude = crate::claude::ClaudeOptions {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let codex = crate::codex::CodexOptions {
+            env,
+            ..Default::default()
+        };
+        for shown in [format!("{claude:?}"), format!("{codex:?}")] {
+            assert!(shown.contains("HTTPS_PROXY"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
+    }
 }

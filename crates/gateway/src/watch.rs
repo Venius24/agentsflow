@@ -295,12 +295,14 @@ pub struct Options {
     pub home: std::path::PathBuf,
     /// Look once, say what was seen, exit: for checking the setup.
     pub once: bool,
+    pub proxy: Option<crate::proxy::RawUrl>,
 }
 
 impl Options {
     pub fn parse(args: &[String]) -> Result<Self> {
         let mut home = None;
         let mut once = false;
+        let mut proxy = None;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -310,14 +312,29 @@ impl Options {
                     ));
                 }
                 "--once" => once = true,
+                "--proxy" => {
+                    proxy = Some(crate::proxy::RawUrl::new(
+                        args.next().context("--proxy needs a URL")?.as_str(),
+                    ));
+                }
                 other => bail!("unknown option {other}"),
             }
         }
         Ok(Self {
-            home: home.context("usage: agentsflow watch --home DIR [--once]")?,
+            home: home.context("usage: agentsflow watch --home DIR [--once] [--proxy URL]")?,
             once,
+            proxy,
         })
     }
+}
+
+/// The client of the local alive check, which never uses a proxy, and the
+/// client of the Telegram messages, which uses the configured one.
+fn clients(proxy: &crate::proxy::Settings) -> Result<(reqwest::Client, reqwest::Client)> {
+    Ok((
+        crate::proxy::direct_client(Duration::from_secs(5))?,
+        crate::proxy::client(proxy.telegram_url(), Duration::from_secs(5))?,
+    ))
 }
 
 pub async fn run(options: Options) -> Result<()> {
@@ -325,9 +342,17 @@ pub async fn run(options: Options) -> Result<()> {
     let config = crate::home::Config::load(&options.home)?;
     let watch = config.watch.clone();
     let telegram = crate::telegram::Config::from_env()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let env_proxy = std::env::var("AGENTSFLOW_PROXY").ok();
+    let proxy = crate::proxy::Settings::resolve(
+        options.proxy.as_ref(),
+        env_proxy.as_deref(),
+        &config.proxy,
+    )?;
+    let proxy_label = proxy.telegram_url().map(crate::proxy::masked);
+    if let Some(label) = &proxy_label {
+        eprintln!("[watch] Telegram через прокси: {label}");
+    }
+    let (client, telegram_client) = clients(&proxy)?;
     let port = watch.port()?;
     let offset = config.offset_minutes();
     let mut machine = Machine::new(watch.misses, watch.kill_hung);
@@ -386,7 +411,14 @@ pub async fn run(options: Options) -> Result<()> {
         if !outbox.is_empty() {
             outbox
                 .flush(async |user, text| {
-                    send_one(&client, telegram.api(), telegram.token(), user, text).await
+                    send_one(
+                        &telegram_client,
+                        telegram.api(),
+                        telegram.token(),
+                        user,
+                        text,
+                    )
+                    .await
                 })
                 .await;
             if !outbox.is_empty() {
@@ -394,6 +426,9 @@ pub async fn run(options: Options) -> Result<()> {
                     "[watch] не дошло до Telegram: {} сообщ., повторю при следующем взгляде",
                     outbox.len()
                 );
+                if let Some(label) = &proxy_label {
+                    eprintln!("[watch] отправка шла через прокси {label}; напрямую не пойдёт");
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(watch.interval_secs)).await;
@@ -570,6 +605,69 @@ mod tests {
         assert!(options.once);
     }
 
+    #[test]
+    fn options_take_a_proxy_and_hide_its_password() {
+        let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let options =
+            Options::parse(&args(&["--home", "h", "--proxy", "http://u:hunter2@p:1"])).unwrap();
+        assert_eq!(
+            options.proxy.as_ref().unwrap().as_str(),
+            "http://u:hunter2@p:1"
+        );
+        assert!(!format!("{options:?}").contains("hunter2"));
+        assert!(Options::parse(&args(&["--home", "h", "--proxy"])).is_err());
+    }
+
+    /// The alive check looks at the gateway's own address: it must reach it
+    /// even though every other call of the watcher goes through the proxy.
+    #[tokio::test]
+    async fn the_alive_check_bypasses_the_proxy_and_telegram_goes_through_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = gateway.local_addr().unwrap().port();
+        let answered = tokio::spawn(async move {
+            let (mut stream, _) = gateway.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let len = stream.read(&mut buffer).await.unwrap();
+            let body = r#"{"ok":true}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..len]).into_owned()
+        });
+        let settings =
+            crate::proxy::Settings::with_url(Some(&format!("http://{proxy_address}"))).unwrap();
+        let (local, telegram) = clients(&settings).unwrap();
+        assert!(alive(&local, &format!("http://127.0.0.1:{port}/api/alive")).await);
+        assert!(answered.await.unwrap().starts_with("GET /api/alive "));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), proxy.accept())
+                .await
+                .is_err(),
+            "the alive check must not touch the proxy"
+        );
+        // Telegram messages do go to the proxy.
+        let seen = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let len = stream.read(&mut buffer).await.unwrap();
+            let reply =
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..len]).into_owned()
+        });
+        assert!(send_one(&telegram, "http://api.telegram.invalid", "tok", 7, "hi").await);
+        assert!(
+            seen.await
+                .unwrap()
+                .starts_with("POST http://api.telegram.invalid/bottok/sendMessage ")
+        );
+    }
+
     #[tokio::test]
     async fn the_ask_wants_a_real_answer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -593,10 +691,7 @@ mod tests {
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
         });
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = crate::proxy::direct_client(Duration::from_secs(5)).unwrap();
         let url = format!("http://127.0.0.1:{port}/api/alive");
         assert!(alive(&client, &url).await);
         assert!(!alive(&client, &url).await, "ok:false is not alive");

@@ -12,13 +12,15 @@ use std::path::Path;
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut command = std::process::Command::new("git");
     command.arg("-C").arg(dir).args(args);
+    // Only fetch and push reach GitHub; the rest of the calls stay local.
+    crate::proxy::apply_git(&mut command, args);
     let out = crate::sources::output_within(command, crate::sources::CALL_TIMEOUT)
         .context("git не запустился")?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
             args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&out.stderr).trim()
+            crate::proxy::scrub(String::from_utf8_lossy(&out.stderr).trim())
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())

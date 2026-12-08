@@ -29,6 +29,7 @@ pub struct RuntimeOptions {
     pub mail: Option<agentsflow_adapters::MailConfig>,
     pub mail_agent_tokens: MailAgentTokens,
     pub mail_thread_limit: usize,
+    pub proxy: crate::proxy::Settings,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
@@ -45,6 +46,7 @@ impl Default for RuntimeOptions {
             mail: None,
             mail_agent_tokens: MailAgentTokens::new(),
             mail_thread_limit: crate::hub::MAX_THREAD_MAILS,
+            proxy: crate::proxy::Settings::default(),
         }
     }
 }
@@ -98,7 +100,7 @@ pub struct SpawnEnv {
     pub workdir: Option<PathBuf>,
     /// More folders the agent may work in. Claude only.
     pub add_dirs: Vec<PathBuf>,
-    /// Extra environment of the agent. Claude only.
+    /// Extra environment of the agent process (proxy variables, memory switch).
     pub env: Vec<(String, String)>,
 }
 
@@ -168,6 +170,7 @@ pub fn spawn_member(hub: &Hub, member: &Member, env: SpawnEnv) -> (Actor, JoinHa
                         cwd: Some(workdir.clone().unwrap_or_else(|| cwd.clone())),
                         mail: mail.clone(),
                         diagnostic: Some(|line| crate::diag::diag("WARN", &format!("ACP: {line}"))),
+                        env: env.clone(),
                     })
                 },
             )
@@ -197,6 +200,7 @@ pub fn spawn_member(hub: &Hub, member: &Member, env: SpawnEnv) -> (Actor, JoinHa
                         mail: mail.clone(),
                         effort: effort.clone(),
                         bypass,
+                        env: env.clone(),
                     })
                 },
             )
@@ -266,7 +270,7 @@ impl Runtime {
                     mcp: None,
                     workdir: None,
                     add_dirs: Vec::new(),
-                    env: Vec::new(),
+                    env: options.proxy.agent_env(member.proxy.as_ref()),
                 },
             );
             tasks.push(task);

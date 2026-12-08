@@ -51,6 +51,10 @@ pub struct ServeOptions {
     mail_thread_limit: usize,
     /// `--home DIR`: departments instead of a standing team.
     home: Option<PathBuf>,
+    proxy_arg: Option<crate::proxy::RawUrl>,
+    proxy: crate::proxy::Settings,
+    /// `--notify`: outgoing webhooks of a classic `serve` (added to `[[notify]]` of a home).
+    notify: Vec<crate::home::NotifyConfig>,
 }
 impl ServeOptions {
     #[cfg(test)]
@@ -79,6 +83,7 @@ impl ServeOptions {
                     .check_bypass(options.allow_bypass)
                     .map_err(|error| anyhow::anyhow!("department {}: {error}", dept.id))?;
             }
+            loaded.check_notify()?;
             options.cwd = loaded.root.clone();
             options.team = Team {
                 members: Vec::new(),
@@ -89,8 +94,25 @@ impl ServeOptions {
             options.team = Team::filtered_pair(options.claude, options.codex)?;
         }
         options.team.check_bypass(options.allow_bypass)?;
+        let proxy_config = match &options.home {
+            Some(home) => crate::home::Config::load(home)?.proxy,
+            None => crate::proxy::Config::default(),
+        };
+        let env_proxy = std::env::var("AGENTSFLOW_PROXY").ok();
+        options.proxy = crate::proxy::Settings::resolve(
+            options.proxy_arg.as_ref(),
+            env_proxy.as_deref(),
+            &proxy_config,
+        )?;
+        for (index, destination) in options.notify.iter().enumerate() {
+            destination
+                .resolve()
+                .map_err(|error| anyhow::anyhow!("--notify #{}: {error:#}", index + 1))?;
+        }
         if options.telegram_requested {
-            options.telegram = Some(crate::telegram::Config::from_env()?);
+            let mut telegram = crate::telegram::Config::from_env()?;
+            telegram.set_proxy(options.proxy.telegram_url())?;
+            options.telegram = Some(telegram);
         }
         Ok(Some(options))
     }
@@ -115,6 +137,9 @@ impl ServeOptions {
             no_log: false,
             mail_thread_limit: crate::hub::MAX_THREAD_MAILS,
             home: None,
+            proxy_arg: None,
+            proxy: crate::proxy::Settings::default(),
+            notify: Vec::new(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -142,6 +167,10 @@ impl ServeOptions {
                 "--projects" => options.projects.push(value.into()),
                 "--log" => options.log = Some(value.into()),
                 "--home" => options.home = Some(value.into()),
+                "--proxy" => options.proxy_arg = Some(crate::proxy::RawUrl::new(value.as_str())),
+                "--notify" => options
+                    .notify
+                    .push(crate::home::NotifyConfig::from_flag(value)),
                 "--workflow" => options.workflows.push(value.into()),
                 "--port" => options.port = value.parse().ok()?,
                 "--mail-thread-limit" => {
@@ -206,6 +235,7 @@ impl ServeOptions {
             mail: None,
             mail_agent_tokens: MailAgentTokens::default(),
             mail_thread_limit: self.mail_thread_limit,
+            proxy: self.proxy.clone(),
         }
     }
 }
@@ -225,6 +255,8 @@ struct AppState {
     manager: Manager,
     /// Department runs of `serve --home`.
     runs: Option<crate::runs::Runs>,
+    /// Outgoing webhooks, by host: never the URL.
+    notify: Vec<crate::notify::Info>,
 }
 impl AppState {
     fn actor(&self, agent: &str) -> Option<&Actor> {
@@ -611,7 +643,7 @@ async fn get_state(State(state): State<AppState>) -> Json<Value> {
         .map(|(id, actor)| (id.to_string(), actor.state()))
         .collect();
     Json(
-        json!({"version": env!("CARGO_PKG_VERSION"), "cwd": state.cwd, "projects_enabled": state.projects.as_ref().is_some_and(|p| p.enabled()), "agents": agents, "team": state.team.members, "workflow": state.manager.state(), "home": state.runs.as_ref().map(|runs| runs.home().root.to_string_lossy().into_owned())}),
+        json!({"version": env!("CARGO_PKG_VERSION"), "cwd": state.cwd, "projects_enabled": state.projects.as_ref().is_some_and(|p| p.enabled()), "agents": agents, "team": state.team.members, "workflow": state.manager.state(), "home": state.runs.as_ref().map(|runs| runs.home().root.to_string_lossy().into_owned()), "proxy": crate::proxy::current().state(), "notify": state.notify}),
     )
 }
 async fn get_projects(State(state): State<AppState>) -> Response {
@@ -962,6 +994,10 @@ pub async fn serve(options: ServeOptions, specs: Vec<Spec>) -> Result<()> {
     LocalSet::new().run_until(serve_local(options, specs)).await
 }
 async fn serve_local(mut options: ServeOptions, specs: Vec<Spec>) -> Result<()> {
+    crate::proxy::install(options.proxy.clone());
+    if let Some(url) = options.proxy.masked() {
+        crate::diag::diag("INFO", &format!("proxy: {url}"));
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, options.port)).await?;
     let port = listener.local_addr()?.port();
     let token = Uuid::new_v4().simple().to_string();
@@ -1046,6 +1082,30 @@ async fn run_session(
     if let Some(config) = &options.telegram {
         secrets.push(config.token().to_owned());
     }
+    let loaded_home = options
+        .home
+        .as_ref()
+        .map(|home| crate::home::Home::load(home))
+        .transpose()?;
+    // Outgoing webhooks: those of the home and the `--notify` flags. Their URLs
+    // and keys are read here once, and the log masks them from now on.
+    let mut notify_configs = loaded_home
+        .as_ref()
+        .map(|home| home.config.notify.clone())
+        .unwrap_or_default();
+    notify_configs.extend(options.notify.iter().cloned());
+    let notify_targets = notify_configs
+        .iter()
+        .enumerate()
+        .map(|(index, config)| {
+            config
+                .resolve()
+                .map_err(|error| anyhow::anyhow!("notify #{}: {error:#}", index + 1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for target in &notify_targets {
+        secrets.extend(target.secrets());
+    }
     crate::diag::init(&options.cwd, secrets)?;
     runtime_options.mail = Some(agentsflow_adapters::MailConfig {
         url: format!("http://127.0.0.1:{port}"),
@@ -1057,9 +1117,46 @@ async fn run_session(
     });
     runtime_options.mail_agent_tokens = mail_agent_tokens.clone();
     let runtime = Runtime::new(runtime_options)?;
-    let runs = match &options.home {
+    // Before the departments start, so what they do at start-up is reported too.
+    let notifier = {
+        let agents = runtime.agents.clone();
+        let departments = loaded_home
+            .as_ref()
+            .map(|home| {
+                home.departments
+                    .iter()
+                    .map(|(id, department)| (id.clone(), department.title.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::notify::Notifier::start(
+            &notify_configs,
+            notify_targets,
+            &runtime.hub,
+            Box::new(move |agent, id| {
+                agents
+                    .get(agent)
+                    .is_some_and(|actor| actor.state().pending.iter().any(|p| p == id))
+            }),
+            departments,
+        )?
+    };
+    if let Some(notifier) = &notifier {
+        crate::diag::diag(
+            "INFO",
+            &format!(
+                "уведомления наружу: {}",
+                notifier
+                    .info()
+                    .iter()
+                    .map(|info| format!("{} ({})", info.host, info.format))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    let runs = match loaded_home {
         Some(home) => {
-            let home = crate::home::Home::load(home)?;
             crate::telegram::set_display_offset(home.config.offset_minutes());
             let state_dir = home.state_dir();
             std::fs::create_dir_all(&state_dir)?;
@@ -1113,6 +1210,10 @@ async fn run_session(
         workflows: specs.to_vec(),
         manager: manager.clone(),
         runs: runs.clone(),
+        notify: notifier
+            .as_ref()
+            .map(crate::notify::Notifier::info)
+            .unwrap_or_default(),
     };
     if first {
         println!("agentsflow: http://127.0.0.1:{port}/?token={token}");
@@ -1154,6 +1255,10 @@ async fn run_session(
         runs.shutdown().await;
     }
     runtime.shutdown().await;
+    // Last: what the shutdown itself reported (stopped runs) still goes out.
+    if let Some(notifier) = notifier {
+        notifier.shutdown().await;
+    }
     crate::diag::diag("INFO", "сервер остановлен");
     crate::diag::close();
     result?;
@@ -1266,6 +1371,8 @@ mod tests {
                 });
                 let (status, state) = project_request(port, token, "GET", "/api/state", "").await;
                 assert_eq!(status, 200);
+                assert_eq!(state["proxy"]["enabled"], false);
+                assert!(state["proxy"]["url_masked"].is_null());
                 assert_eq!(state["cwd"], b.to_string_lossy().as_ref());
                 let (_, tasks) = project_request(port, token, "GET", "/api/tasks", "").await;
                 assert!(tasks["tasks"].as_array().unwrap().is_empty());
@@ -1282,6 +1389,118 @@ mod tests {
                 std::fs::remove_dir_all(root).unwrap();
             })
             .await;
+    }
+    /// `serve --notify`: the session starts the notifier, `/api/state` shows
+    /// the host and never the URL, and an event of the hub reaches the hook.
+    #[tokio::test]
+    async fn serve_notifies_and_state_shows_hosts_not_urls() {
+        LocalSet::new()
+            .run_until(async {
+                let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let sink = received.clone();
+                let hook = Router::new().route(
+                    "/hook/credential",
+                    post(move |body: String| {
+                        let sink = sink.clone();
+                        async move {
+                            sink.lock().unwrap().push(body);
+                            StatusCode::OK
+                        }
+                    }),
+                );
+                let hook_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let hook_port = hook_listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    axum::serve(hook_listener, hook).await.unwrap();
+                });
+                let root = std::env::temp_dir().join(format!("agentsflow-notify-{}", Uuid::new_v4()));
+                let (a, b) = (root.join("a"), root.join("b"));
+                for path in [&a, &b] {
+                    std::fs::create_dir_all(path.join(".git")).unwrap();
+                }
+                let args = ["--notify".to_owned(), format!("http://127.0.0.1:{hook_port}/hook/credential")];
+                let mut options = ServeOptions::parse_checked(&args).unwrap().unwrap();
+                options.cwd = crate::projects::canonical(&a).unwrap();
+                options.projects = vec![root.clone()];
+                let b = crate::projects::canonical(&b).unwrap();
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let listener = listener.into_std().unwrap();
+                let token = "test-token";
+                let socket = TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
+                let session = tokio::task::spawn_local(async move {
+                    run_session(&options, &[], socket, port, token, false, None).await
+                });
+                let (status, state) = project_request(port, token, "GET", "/api/state", "").await;
+                assert_eq!(status, 200);
+                assert_eq!(
+                    state["notify"],
+                    json!([{"host":"127.0.0.1","format":"json","events":["needs_owner","result","stuck","error"]}])
+                );
+                assert!(!state.to_string().contains("credential"));
+                let (_, created) =
+                    project_request(port, token, "POST", "/api/tasks", r#"{"title":"Ship it"}"#).await;
+                let id = created["task"]["id"].as_str().unwrap().to_owned();
+                let patch = project_request(port, token, "PATCH", &format!("/api/tasks/{id}"), r#"{"status":"review"}"#).await;
+                assert_eq!(patch.0, 200);
+                for _ in 0..200 {
+                    if !received.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let body: Value = serde_json::from_str(&received.lock().unwrap()[0]).unwrap();
+                assert_eq!(body["event"], "needs_owner");
+                assert_eq!(body["task_title"], "Ship it");
+                let switch = json!({"path":b}).to_string();
+                assert_eq!(
+                    project_request(port, token, "POST", "/api/project/switch", &switch).await.0,
+                    202
+                );
+                assert_eq!(session.await.unwrap().unwrap(), Some(b));
+                // The log never holds the URL.
+                if let Ok(log) = std::fs::read_to_string(a.join(".agentsflow/server.log")) {
+                    assert!(!log.contains("credential"), "{log}");
+                    assert!(log.contains("уведомления наружу: 127.0.0.1"), "{log}");
+                }
+                drop(listener);
+                let _ = std::fs::remove_dir_all(root);
+            })
+            .await;
+    }
+
+    #[test]
+    fn notify_flags_are_repeated_and_checked_without_echoing_the_url() {
+        let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let options = ServeOptions::parse_basic(&args(&[
+            "--notify",
+            "https://hooks.slack.com/services/T/B/credential",
+            "--notify",
+            "ntfy=env:AGENTSFLOW_TEST_URL_NOT_SET_1",
+        ]))
+        .unwrap();
+        assert_eq!(options.notify.len(), 2);
+        assert_eq!(options.notify[0].format, "slack");
+        assert_eq!(options.notify[1].format, "ntfy");
+        assert!(ServeOptions::parse_basic(&args(&["--notify"])).is_none());
+        for bad in [
+            "http://hooks.example.test/credential",
+            "env:AGENTSFLOW_TEST_URL_NOT_SET_1",
+            "not-a-url-credential",
+        ] {
+            let error = ServeOptions::parse_checked(&args(&["--notify", bad]))
+                .err()
+                .expect(bad);
+            let error = format!("{error:#}");
+            assert!(
+                !error.contains("credential") && !error.contains("hooks.example"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1306,6 +1525,7 @@ mod tests {
                     team: runtime.team.clone(),
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -1575,6 +1795,7 @@ mod tests {
                     team: runtime.team.clone(),
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -1687,6 +1908,7 @@ mod tests {
                     team,
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -1746,6 +1968,7 @@ mod tests {
                     team,
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -1816,6 +2039,7 @@ mod tests {
                     team,
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -1882,6 +2106,7 @@ mod tests {
                     team: Team::preset("pair").unwrap(),
                     shutdown,
                     workflows: Vec::new(),
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -2024,6 +2249,7 @@ mod tests {
                     team: runtime.team.clone(),
                     shutdown,
                     workflows: vec![spec, role_spec],
+                    notify: Vec::new(),
                     manager: manager.clone(),
                     runs: None,
                 };
@@ -2103,6 +2329,7 @@ mod tests {
                     team: runtime.team.clone(),
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -2248,6 +2475,7 @@ mod tests {
                     team: runtime.team.clone(),
                     shutdown,
                     workflows: vec![],
+                    notify: Vec::new(),
                     manager,
                     runs: None,
                 };
@@ -2369,6 +2597,38 @@ mod tests {
         assert!(ServeOptions::parse(&args(&["--no-log"])).unwrap().no_log);
         assert!(ServeOptions::parse(&args(&["--agents", "claude,other"])).is_none());
         assert!(ServeOptions::parse(&args(&["--port", "99999"])).is_none());
+    }
+
+    #[test]
+    fn proxy_flag_is_resolved_masked_and_validated() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let options = ServeOptions::parse(&args(&["--proxy", "tor"])).unwrap();
+        assert_eq!(options.proxy.url(), Some("socks5h://127.0.0.1:9050"));
+        assert_eq!(
+            options.runtime_options().proxy.url(),
+            Some("socks5h://127.0.0.1:9050")
+        );
+        let options = ServeOptions::parse(&args(&[
+            "--proxy",
+            "http://alice:hunter2@proxy.example:3128",
+        ]))
+        .unwrap();
+        let state = options.proxy.state();
+        assert_eq!(state["enabled"], true);
+        assert_eq!(state["url_masked"], "http://***:***@proxy.example:3128/");
+        assert!(!state.to_string().contains("hunter2"));
+        let error = ServeOptions::parse_checked(&args(&["--proxy", "ftp://alice:hunter2@h"]))
+            .err()
+            .unwrap();
+        assert!(!format!("{error:#}").contains("hunter2"));
+        assert!(ServeOptions::parse(&args(&["--proxy"])).is_none());
+        // `off` wins over anything the environment says.
+        assert!(
+            !ServeOptions::parse(&args(&["--proxy", "off"]))
+                .unwrap()
+                .proxy
+                .enabled()
+        );
     }
 
     #[test]

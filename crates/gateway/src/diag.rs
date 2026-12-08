@@ -41,6 +41,13 @@ pub fn init(cwd: &Path, secrets: Vec<String>) -> std::io::Result<()> {
     });
     Ok(())
 }
+/// One more string the log must never show (a proxy password, say).
+pub fn add_secret(secret: String) {
+    let mut log = log().lock().unwrap();
+    if !secret.is_empty() && !log.secrets.contains(&secret) {
+        log.secrets.push(secret);
+    }
+}
 pub fn close() {
     log().lock().unwrap().file = None;
 }

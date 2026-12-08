@@ -328,6 +328,7 @@ impl Engine {
             sites: Vec::new(),
             repos: Vec::new(),
             workdir: None,
+            proxy: None,
         };
         let mut spec = Spec::parse(
             "name = \"orchestrator\"\n[[step]]\nid = \"plan\"\nagent = \"lead\"\nprompt = \"{brief}\"\n",

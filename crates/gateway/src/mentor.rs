@@ -151,6 +151,7 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
                 sites: Vec::new(),
                 repos: Vec::new(),
                 workdir: None,
+                proxy: None,
             });
             AgentId::from(id)
         }
