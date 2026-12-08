@@ -30,6 +30,9 @@ use uuid::Uuid;
 
 /// Sender id of gateway notices in the owner's mailbox.
 pub const NOTICE_FROM: &str = "agentsflow";
+/// Daily letter to the owner about tasks that wait for them, local time.
+const REMINDER_CRON: &str = "0 10 * * *";
+const REMINDER_KEY: &str = "owner-reminder";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
@@ -491,6 +494,7 @@ impl Runs {
             loop {
                 tick.tick().await;
                 ticker.fire_schedules(now_ms());
+                ticker.remind_owner(now_ms());
             }
         });
         runs
@@ -1163,6 +1167,90 @@ impl Runs {
                 ..Default::default()
             },
         )
+    }
+
+    /// Once a day at [`REMINDER_CRON`], a letter to the owner with every task
+    /// that waits for them: unanswered questions, a stuck run, a result to
+    /// accept. A message missed in Telegram no longer leaves a task silent.
+    /// Returns the ids listed, empty when nothing was due or nothing waits.
+    pub(crate) fn remind_owner(&self, now: u64) -> Vec<String> {
+        let offset = self.home().config.offset_minutes();
+        {
+            let mut shared = self.shared.lock().unwrap();
+            let entry = shared
+                .schedules
+                .entries
+                .entry(REMINDER_KEY.to_owned())
+                .or_default();
+            let Some(last) = entry.last_ms else {
+                entry.last_ms = Some(now);
+                shared.schedules.save();
+                return Vec::new();
+            };
+            let next = crate::schedule::Cron::parse(REMINDER_CRON)
+                .ok()
+                .and_then(|cron| cron.next_after(last, offset));
+            if !next.is_some_and(|next| next <= now) {
+                return Vec::new();
+            }
+            entry.last_ms = Some(now);
+            shared.schedules.save();
+        }
+        let mut lines = Vec::new();
+        let mut ids = Vec::new();
+        let mut tasks = self.hub.tasks(false);
+        tasks.sort_by_key(|task| task.created_ms);
+        for task in tasks {
+            let Some(work) = task.work.as_ref() else {
+                continue;
+            };
+            let open = work.questions.iter().filter(|q| q.answer.is_none()).count();
+            let what = match work.state {
+                WorkState::Waiting if open > 0 => format!("вопросов без ответа: {open}"),
+                WorkState::Waiting => "ждёт вашего решения".to_owned(),
+                WorkState::Stuck => format!(
+                    "застряла: {}",
+                    work.stuck_reason.as_deref().unwrap_or("причина в карточке")
+                ),
+                WorkState::Review => "ждёт приёмки".to_owned(),
+                _ => continue,
+            };
+            let days = now.saturating_sub(task.updated_ms) / 86_400_000;
+            let since = if days == 0 {
+                "сегодня".to_owned()
+            } else {
+                format!("{days} дн.")
+            };
+            lines.push(format!(
+                "- «{}» (отдел {}, {}): {what}; ждёт {since}",
+                task.title, work.department, task.id
+            ));
+            ids.push(task.id.clone());
+        }
+        if lines.is_empty() {
+            return ids;
+        }
+        let body = format!(
+            "Ждут вашего ответа задач: {}.
+{}
+
+Ответьте в карточке задачи или здесь; ненужную задачу можно остановить.",
+            lines.len(),
+            lines.join(
+                "
+"
+            )
+        );
+        if let Err(error) = self.hub.send_mail(
+            AgentId::from(NOTICE_FROM),
+            AgentId::orchestrator(),
+            "Ждут вас".into(),
+            body,
+            None,
+        ) {
+            crate::server_diag!("reminder failed: {error}");
+        }
+        ids
     }
 
     /// Creates the tasks whose time has come. A schedule seen for the first
@@ -3633,6 +3721,41 @@ mod tests {
             assert!(runs.run_schedule(&key).is_ok());
             assert!(runs.run_schedule("pr-00000000").is_err());
             assert!(runs.pause_schedule("nope", true).is_err());
+        }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_owner_is_reminded_once_a_day_of_what_waits() {
+        let dir = temp();
+        let home = home_with(&dir, crate::department::tests::SAMPLE);
+        // 2026-11-02 08:30 UTC; reminders at 10:00 in the home's offset.
+        let t0 = 1_793_577_600_000 + 8 * 3_600_000 + 30 * 60_000;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(tokio::task::LocalSet::new().run_until(async {
+            let hub = Hub::new();
+            let env = scripted(None, &["VERDICT: APPROVED"], None);
+            let runs = Runs::start(hub.clone(), home.clone(), Ledger::memory(), env);
+            let id = runs
+                .create(AgentId::orchestrator(), waiting("pr"))
+                .unwrap()
+                .id;
+            assert!(runs.remind_owner(t0).is_empty(), "first sight only counts");
+            let fired = runs.remind_owner(t0 + 26 * 3_600_000);
+            assert_eq!(fired, vec![id.clone()]);
+            assert!(
+                runs.remind_owner(t0 + 27 * 3_600_000).is_empty(),
+                "once a day"
+            );
+            let (history, _) = hub.subscribe();
+            assert!(history.iter().any(|envelope| matches!(
+                &envelope.event,
+                Event::Mail { subject, body, .. }
+                    if subject == "Ждут вас" && body.contains("вопросов без ответа: 1")
+            )));
         }));
         std::fs::remove_dir_all(dir).unwrap();
     }
