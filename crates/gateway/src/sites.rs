@@ -641,6 +641,13 @@ pub async fn login(
                     }
                 }
             }
+        } else if let (false, None, Some(before)) =
+            (pressed_before, field_login, spot(&state, "before"))
+        {
+            // The login field may sit under another tab (Kaspi opens on "Телефон",
+            // so the email field is not on screen): press the tab to reveal it.
+            pressed_before = true;
+            page.click(before.0, before.1).await?;
         } else if let Some(place) = field_login {
             if let (false, Some(before)) = (pressed_before, spot(&state, "before")) {
                 pressed_before = true;
@@ -907,6 +914,22 @@ go.onclick = function(){
 the_code.onkeydown = function(e){ if (mode === '?enter' && e.key === 'Enter') location.href = '/app'; };
 </script>"#;
 
+    /// Shaped like the Kaspi login: it opens on the "Телефон" tab and the email
+    /// field waits to the right of the card, clipped, until its tab is pressed.
+    const TABS_PAGE: &str = r#"<!doctype html><meta charset=utf-8><title>login</title>
+<style>#card{margin-left:300px;width:300px;height:200px;overflow:hidden}#row{display:flex;width:600px}#row input{width:300px;flex:none}</style>
+<div id=card>
+<div role=tablist><button role=tab id=tphone>Телефон</button><button role=tab id=temail>Email</button></div>
+<div id=row><input id=phone placeholder=Телефон><input id=email placeholder=Email></div>
+<button id=next>Продолжить</button>
+</div>
+<script>
+var row = document.getElementById('row');
+temail.onclick = function(){ row.style.marginLeft = '-300px'; };
+tphone.onclick = function(){ row.style.marginLeft = '0'; };
+next.onclick = function(){ if (row.style.marginLeft === '-300px' && email.value === 'owner@test.local') location.href = '/app'; };
+</script>"#;
+
     async fn serve_pages() -> u16 {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -925,6 +948,8 @@ the_code.onkeydown = function(e){ if (mode === '?enter' && e.key === 'Enter') lo
                     let body = if path.starts_with("/app") {
                         // A search box must not be taken for a login form.
                         "<!doctype html><title>app</title><input type=text id=search>".to_owned()
+                    } else if path.starts_with("/login-tabs") {
+                        TABS_PAGE.to_owned()
                     } else if path.starts_with("/login-panels") {
                         PANELS_PAGE.to_owned()
                     } else {
@@ -1141,6 +1166,15 @@ the_code.onkeydown = function(e){ if (mode === '?enter' && e.key === 'Enter') lo
         let silent = login(&mut page, &dead, Some("424242"), None).await.unwrap();
         assert_eq!(silent, Outcome::NoReaction);
         assert!(!silent.pauses());
+
+        // The login field hides under another tab: the tab is pressed first.
+        let mut tabs = site(format!("{base}/login-tabs"), "test-secret-1");
+        tabs.before_login = Some("Email".into());
+        tabs.login_selector = Some("#email".into());
+        tabs.submit_selector = Some("#next".into());
+        page.navigate(&format!("{base}/login-tabs")).await.unwrap();
+        let tabbed = login(&mut page, &tabs, None, None).await.unwrap();
+        assert_eq!(tabbed, Outcome::LoggedIn);
 
         page.detach().await;
         browser.close().await;
