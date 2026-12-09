@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub(crate) mod files;
 mod reader;
@@ -130,6 +130,63 @@ impl Config {
 
 /// How much of a mail fits into the chat: Telegram allows 4096 characters.
 const MAIL_DIRECT_LIMIT: usize = 3500;
+const UPDATE_TEXT_LIMIT: usize = 16 * 1024;
+const UPDATE_IDS_LIMIT: usize = 2048;
+
+fn limit_update_text(text: &str) -> &str {
+    let mut end = text.len().min(UPDATE_TEXT_LIMIT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[derive(Default)]
+struct UpdateIds {
+    path: Option<std::path::PathBuf>,
+    ids: VecDeque<i64>,
+}
+
+impl UpdateIds {
+    fn open(path: Option<std::path::PathBuf>) -> Self {
+        let mut ids = Self { path, ..Self::default() };
+        if let Some(path) = &ids.path {
+            match std::fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice(&bytes) {
+                    Ok(saved) => ids.ids = saved,
+                    Err(error) => crate::server_diag!("telegram: журнал принятых обновлений повреждён: {error}"),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => crate::server_diag!("telegram: журнал принятых обновлений не прочитан: {error}"),
+            }
+        }
+        ids
+    }
+
+    fn save(&mut self, id: i64) -> std::io::Result<()> {
+        use std::io::Write;
+
+        if !self.ids.contains(&id) {
+            self.ids.push_back(id);
+            while self.ids.len() > UPDATE_IDS_LIMIT {
+                self.ids.pop_front();
+            }
+        }
+        if let Some(path) = &self.path {
+            let temp = path.with_extension("tmp");
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::File::create(&temp)?;
+            serde_json::to_writer(&mut file, &self.ids)?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(temp, path)?;
+        }
+        Ok(())
+    }
+}
 const MAIL_PREVIEW_LIMIT: usize = 400;
 
 /// The status screen's line about the proxy (masked); none without a proxy.
@@ -412,6 +469,9 @@ struct Bridge {
     inbox: HashMap<i64, files::Inbox>,
     fetched_tx: mpsc::UnboundedSender<files::Fetched>,
     fetched_rx: Option<mpsc::UnboundedReceiver<files::Fetched>>,
+    update_ids: UpdateIds,
+    update_key: Option<String>,
+    retry_update: bool,
 }
 
 impl Bridge {
@@ -483,6 +543,9 @@ impl Bridge {
             inbox: HashMap::new(),
             fetched_tx,
             fetched_rx: Some(fetched_rx),
+            update_ids: UpdateIds::default(),
+            update_key: None,
+            retry_update: false,
         }
     }
     fn set_language_file(&mut self, path: std::path::PathBuf) {
@@ -1764,6 +1827,27 @@ impl Bridge {
             self.queue(chat, text, None);
         }
     }
+    async fn consume_update(&mut self, update: &Value) -> std::io::Result<()> {
+        let id = update.get("update_id").and_then(Value::as_i64);
+        if !id.is_some_and(|id| self.update_ids.ids.contains(&id)) {
+            self.retry_update = false;
+            self.update_key = id.map(|id| {
+                let bot = self.config.token.split(':').next().unwrap_or_default();
+                let bot = bot.parse::<u64>().unwrap_or_default();
+                format!("tg-{bot}-{id}")
+            });
+            self.update(update).await;
+            self.update_key = None;
+            if self.retry_update {
+                return Err(std::io::Error::other("задание ещё не принято"));
+            }
+        }
+        if let Some(id) = id {
+            self.update_ids.save(id)?;
+        }
+        Ok(())
+    }
+
     async fn update(&mut self, update: &Value) {
         if let Some(callback) = update.get("callback_query") {
             let id = callback.get("id").and_then(Value::as_str).unwrap_or("");
@@ -2171,6 +2255,15 @@ impl Bridge {
                 return;
             }
             let raw = message.get("text").and_then(Value::as_str).unwrap_or("");
+            let limited = limit_update_text(raw);
+            if limited.len() != raw.len() {
+                self.queue(
+                    chat,
+                    tr(self.language(chat), "Сообщение обрезано до 16 КиБ."),
+                    None,
+                );
+            }
+            let raw = limited;
             let is_menu = raw.starts_with('/')
                 || matches!(
                     raw,
@@ -2234,24 +2327,26 @@ impl Bridge {
                         "Отправка заданий из Telegram выключена владельцем",
                     )
                     .to_owned()
-                } else if raw.chars().count() > 8000 {
-                    tr(
-                        self.language(user.unwrap_or_default()),
-                        "Сообщение длиннее 8000 символов",
-                    )
-                    .to_owned()
                 } else {
-                    match runs.message(raw) {
+                    match runs.owner_message(raw, Vec::new(), self.update_key.as_deref()) {
                         Ok(()) => tr(
                             self.language(user.unwrap_or_default()),
                             "🧭 Принял, разбираю…",
                         )
                         .to_owned(),
-                        Err(error) => i18n::render(
-                            self.language(chat),
-                            "Не получилось: {error}",
-                            &[("error", &error.to_string())],
-                        ),
+                        Err(error) => {
+                            self.retry_update = self.update_key.is_some()
+                                && error == crate::orchestrator::INBOX_SAVE_ERROR;
+                            if self.retry_update {
+                                crate::server_diag!("telegram: повторим сохранение задания");
+                                return;
+                            }
+                            i18n::render(
+                                self.language(chat),
+                                "Не получилось: {error}",
+                                &[("error", &error)],
+                            )
+                        }
                     }
                 };
                 self.queue(chat, &answer, None);
@@ -2501,7 +2596,9 @@ fn retryable(result: &Result<Value, frankenstein::Error>) -> bool {
     }
 }
 
-async fn poll(config: Config, tx: mpsc::UnboundedSender<Value>, mut stop: watch::Receiver<bool>) {
+type IncomingUpdate = (Value, oneshot::Sender<bool>);
+
+async fn poll(config: Config, tx: mpsc::Sender<IncomingUpdate>, mut stop: watch::Receiver<bool>) {
     let bot = config.bot();
     let mut offset = 0_i64;
     let mut delay = 1_u64;
@@ -2545,14 +2642,33 @@ async fn poll(config: Config, tx: mpsc::UnboundedSender<Value>, mut stop: watch:
                         bot.request("setMyCommands", Some(bot_commands())).await;
                 } else if let Some(updates) = value.get("result").and_then(Value::as_array) {
                     for update in updates {
-                        if let Some(id) = update.get("update_id").and_then(Value::as_i64) {
-                            offset = offset.max(id.saturating_add(1));
+                        let Some(id) = update.get("update_id").and_then(Value::as_i64) else {
+                            continue;
+                        };
+                        if id < offset {
+                            continue;
                         }
-                        if tx.send(update.clone()).is_err() {
+                        let (ack, received) = oneshot::channel();
+                        if tx.send((update.clone(), ack)).await.is_err() {
                             return;
                         }
+                        let accepted = tokio::select! {
+                            biased;
+                            _ = stop.wait_for(|v| *v) => return,
+                            accepted = received => accepted.unwrap_or(false),
+                        };
+                        if !accepted {
+                            tokio::select! {
+                                _ = stop.wait_for(|v| *v) => return,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                            break;
+                        }
+                        offset = id.saturating_add(1);
                     }
-                    if updates.is_empty() {
+                    if updates.is_empty() || updates.iter().all(|update| {
+                        update.get("update_id").and_then(Value::as_i64).is_none_or(|id| id < offset)
+                    }) {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -2594,6 +2710,7 @@ pub async fn run(
     agents: Agents,
     team: Team,
     control: Option<Control>,
+    project_state_dir: std::path::PathBuf,
     mut stop: watch::Receiver<bool>,
 ) {
     let (history, mut events) = hub.subscribe();
@@ -2604,14 +2721,17 @@ pub async fn run(
         .as_ref()
         .and_then(|c| c.runs.as_ref())
         .map(|runs| runs.home().state_dir())
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|cwd| cwd.join(".agentsflow"))
-        });
-    if let Some(path) = state_dir.map(|dir| dir.join("telegram-languages.json")) {
-        bridge.set_language_file(path);
-    }
+        .unwrap_or(project_state_dir);
+    bridge.set_language_file(state_dir.join("telegram-languages.json"));
+    let bot = config
+        .token
+        .split(':')
+        .next()
+        .and_then(|id| id.parse::<u64>().ok())
+        .unwrap_or_default();
+    bridge.update_ids = UpdateIds::open(Some(
+        state_dir.join(format!("telegram-updates-{bot}.json")),
+    ));
     if let Some(name) = bridge
         .control
         .as_ref()
@@ -2634,7 +2754,7 @@ pub async fn run(
         }
     }
     let mut fetched = bridge.fetched_rx.take().expect("taken once");
-    let (tx, mut updates) = mpsc::unbounded_channel();
+    let (tx, mut updates) = mpsc::channel(1);
     let polling = tokio::task::spawn_local(poll(config, tx, stop.clone()));
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut stats = tokio::time::interval(Duration::from_secs(60));
@@ -2660,7 +2780,17 @@ pub async fn run(
                        Err(_) => break,
                    },
                    Some(file) = fetched.recv() => bridge.fetched(file),
-                   Some(update) = updates.recv() => tokio::select! { biased; _ = operation_stop.wait_for(|v| *v) => break, _ = bridge.update(&update) => {} },
+                    Some((update, ack)) = updates.recv() => {
+                        let result = tokio::select! {
+                            biased;
+                            _ = operation_stop.wait_for(|v| *v) => break,
+                            result = bridge.consume_update(&update) => result,
+                        };
+                        if let Err(error) = &result {
+                            crate::server_diag!("telegram: не записано подтверждение обновления: {error}");
+                        }
+                        let _ = ack.send(result.is_ok());
+                    },
                    _ = tick.tick() => tokio::select! { biased; _ = operation_stop.wait_for(|v| *v) => break, _ = async { bridge.settle_inbox().await; bridge.flush().await; } => {} },
                    _ = stats.tick() => if bridge.rejected > 0 { crate::server_diag!("telegram: ignored {} unauthorized updates", bridge.rejected); bridge.rejected = 0; },
                    _ = screens.tick() => tokio::select! { biased; _ = operation_stop.wait_for(|v| *v) => break, _ = async { bridge.refresh_screens().await; bridge.refresh_workflow().await; } => {} },
@@ -2680,6 +2810,44 @@ mod tests {
         routing::post,
     };
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn duplicate_update_does_not_create_another_task_after_restart() {
+        let directory = std::env::temp_dir().join(format!("agentsflow-updates-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("updates.json");
+        let board = directory.join("board.json");
+        let config = Config::parse("12:secret".into(), "11", "http://127.0.0.1:1".into()).unwrap();
+        let update = json!({"update_id":42,"message":{"from":{"id":11},"chat":{"id":11,"type":"private"},"text":"/task Первая"}});
+        {
+            let hub = Hub::new();
+            hub.set_board_file(&board).unwrap();
+            let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
+            bridge.update_ids = UpdateIds::open(Some(path.clone()));
+            bridge.consume_update(&update).await.unwrap();
+            bridge.consume_update(&update).await.unwrap();
+            assert_eq!(hub.tasks(false).len(), 1);
+        }
+        for ack_was_saved in [true, false] {
+            let hub = Hub::new();
+            hub.set_board_file(&board).unwrap();
+            let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
+            if ack_was_saved {
+                bridge.update_ids = UpdateIds::open(Some(path.clone()));
+                assert!(bridge.update_ids.ids.contains(&42));
+            }
+            bridge.consume_update(&update).await.unwrap();
+            assert_eq!(hub.tasks(false).len(), 1);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn text_limit_does_not_split_utf8() {
+        let text = format!("{}я", "x".repeat(UPDATE_TEXT_LIMIT - 1));
+        assert_eq!(limit_update_text(&text).len(), UPDATE_TEXT_LIMIT - 1);
+    }
+
     type RequestLog = Arc<Mutex<Vec<(String, Value)>>>;
     type RawRequestLog = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
     type AttemptLog = (Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<Value>>>);
@@ -3433,29 +3601,42 @@ mod tests {
     async fn poll_retries_get_me_and_receives_updates() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let attempts = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route("/{path}/{method}", post(|Path((path, method)): Path<(String, String)>, State(attempts): State<Arc<AtomicUsize>>| async move {
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route("/{path}/{method}", post(|Path((path, method)): Path<(String, String)>, State((attempts, offsets)): State<(Arc<AtomicUsize>, Arc<Mutex<Vec<i64>>>)>, body: axum::body::Bytes| async move {
             assert_eq!(path, "bottest-secret");
             if method == "getMe" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error_code":500,"description":"failed"})))
             } else if method == "getMe" {
                 (axum::http::StatusCode::OK, Json(json!({"ok":true,"result":{"username":"test_bot"}})))
             } else {
+                if method == "getUpdates" {
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    offsets.lock().unwrap().push(body["offset"].as_i64().unwrap());
+                }
                 (axum::http::StatusCode::OK, Json(json!({"ok":true,"result":[{"update_id":1,"message":{"from":{"id":11},"chat":{"id":11,"type":"private"},"text":"/help"}}]})))
             }
-        })).with_state(attempts.clone());
+        })).with_state((attempts.clone(), offsets.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config =
             Config::parse("test-secret".into(), "11", format!("http://{address}")).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(1);
         let (stop, shutdown) = watch::channel(false);
         let task = tokio::spawn(poll(config, tx, shutdown));
-        let update = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let (update, ack) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(update["message"]["from"]["id"], 11);
+        ack.send(false).unwrap();
+        let (repeated, ack) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeated["update_id"], update["update_id"]);
+        assert_eq!(*offsets.lock().unwrap(), vec![0, 0]);
+        ack.send(true).unwrap();
         assert!(attempts.load(Ordering::SeqCst) >= 2);
         stop.send(true).unwrap();
         task.await.unwrap();

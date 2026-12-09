@@ -518,7 +518,7 @@ pub struct Supervisor {
 }
 
 /// Called with where the run stands before every step.
-pub type OnCheckpoint = std::rc::Rc<dyn Fn(&Checkpoint)>;
+pub type OnCheckpoint = std::rc::Rc<dyn Fn(&Checkpoint) -> Result<()>>;
 
 /// Where a run stands between steps: enough to start the workflow again at
 /// `step` without running the finished steps again.
@@ -983,7 +983,7 @@ async fn execute_steps(
                 count,
                 loops: loops.clone(),
                 history: history.clone(),
-            });
+            })?;
         }
         let note = match resumed.take() {
             Some(hold) => {
@@ -2302,7 +2302,8 @@ prompt='third after {prev.output} and {a.output}'
                 hold,
             }),
             checkpoint: Some(std::rc::Rc::new(move |checkpoint: &Checkpoint| {
-                seen.borrow_mut().push(checkpoint.clone())
+                seen.borrow_mut().push(checkpoint.clone());
+                Ok(())
             })),
         };
         let run = tokio::task::spawn_local({

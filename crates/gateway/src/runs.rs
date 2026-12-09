@@ -41,6 +41,7 @@ pub enum StopReason {
     Budget,
     Month,
     Shutdown,
+    Storage,
     /// The owner chose "stop" on the card of a silent run.
     Stalled,
 }
@@ -200,7 +201,7 @@ pub struct Runs {
     hub: Hub,
     ledger: Ledger,
     shared: Arc<Mutex<Shared>>,
-    tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::Sender<Cmd>,
 }
 struct Shared {
     home: Arc<Home>,
@@ -462,7 +463,17 @@ impl Runs {
         let runs_state_dir = home.state_dir();
         let _ = std::fs::create_dir_all(&runs_state_dir);
         let schedules = crate::schedule::State::open(runs_state_dir.join("schedules.json"));
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(128);
+        let unreadable = ledger.unreadable();
+        if unreadable > 0 {
+            let _ = hub.send_mail(
+                AgentId::from(NOTICE_FROM),
+                AgentId::orchestrator(),
+                "Проверьте журнал расходов".into(),
+                format!("Не удалось восстановить записей: {unreadable}. Показанная сумма может быть ниже фактической."),
+                None,
+            );
+        }
         let runs = Self {
             hub: hub.clone(),
             ledger: ledger.clone(),
@@ -511,6 +522,15 @@ impl Runs {
 
     /// A message of the owner with files: they go to every task made from it.
     pub fn message_with_files(&self, text: &str, files: Vec<String>) -> Result<(), String> {
+        self.owner_message(text, files, None)
+    }
+
+    pub fn owner_message(
+        &self,
+        text: &str,
+        files: Vec<String>,
+        telegram_key: Option<&str>,
+    ) -> Result<(), String> {
         // A login code dies in minutes: it goes straight to the one task that
         // asked for it, without waiting for an orchestrator session.
         if files.is_empty()
@@ -527,9 +547,20 @@ impl Runs {
             return Ok(());
         }
         let orchestrator = self.shared.lock().unwrap().orchestrator.clone();
-        orchestrator
-            .ok_or_else(|| "оркестратор не запущен".to_owned())?
-            .message_with_files(text, files)
+        let orchestrator = orchestrator.ok_or_else(|| "оркестратор не запущен".to_owned())?;
+        if let Some(key) = telegram_key {
+            let source = format!("telegram:{key}:");
+            if self.hub.tasks(true).iter().any(|task| {
+                task.work
+                    .as_ref()
+                    .is_some_and(|work| work.source.starts_with(&source))
+            }) {
+                return Ok(());
+            }
+            orchestrator.telegram(text, files, key)
+        } else {
+            orchestrator.message_with_files(text, files)
+        }
     }
 
     /// The task a bare number answers: the only one asking for a code.
@@ -594,7 +625,7 @@ impl Runs {
     }
 
     pub fn kick(&self) {
-        let _ = self.tx.send(Cmd::Kick);
+        let _ = self.tx.try_send(Cmd::Kick);
     }
 
     /// The owner's note to an agent of a running task (`dept:member:task`):
@@ -663,8 +694,12 @@ impl Runs {
             return false;
         }
         self.tx
-            .send(Cmd::Stop(task.to_owned(), StopReason::Owner))
+            .try_send(Cmd::Stop(task.to_owned(), StopReason::Owner))
             .is_ok()
+    }
+
+    pub(crate) fn command_queue_full(&self) -> bool {
+        self.tx.capacity() == 0
     }
 
     /// "Wait more" for a silent run: it stays quiet for one more period.
@@ -694,22 +729,22 @@ impl Runs {
             .task(task)
             .and_then(|t| t.work)
             .is_some_and(|work| work.silent_since_ms.is_some());
-        silent && self.tx.send(command).is_ok()
+        silent && self.tx.try_send(command).is_ok()
     }
 
     /// The owner agreed to the closing comment waiting on `task`.
     pub fn publish_comment(&self, task: &str) -> bool {
-        self.tx.send(Cmd::PublishComment(task.to_owned())).is_ok()
+        self.tx.try_send(Cmd::PublishComment(task.to_owned())).is_ok()
     }
 
     /// The owner declined it.
     pub fn drop_comment(&self, task: &str) -> bool {
-        self.tx.send(Cmd::DropComment(task.to_owned())).is_ok()
+        self.tx.try_send(Cmd::DropComment(task.to_owned())).is_ok()
     }
 
     /// Stops every run and waits (up to 20 s) for their agents to exit.
     pub async fn shutdown(&self) {
-        let _ = self.tx.send(Cmd::StopAll(StopReason::Shutdown));
+        let _ = self.tx.send(Cmd::StopAll(StopReason::Shutdown)).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while !self.shared.lock().unwrap().running.is_empty()
             && tokio::time::Instant::now() < deadline
@@ -1558,7 +1593,7 @@ struct Engine {
     ledger: Ledger,
     env: RunEnv,
     shared: Arc<Mutex<Shared>>,
-    tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::Sender<Cmd>,
     agents: HashMap<AgentId, AgentMeta>,
     active: HashMap<String, Active>,
     /// Events already seen on GitHub.
@@ -1580,7 +1615,7 @@ impl Engine {
         self.shared.lock().unwrap().home.clone()
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
         // Durable events drive the engine (spend, task changes); the live
         // channel is read only for signs of life, so a burst of text
         // fragments can make it lag without losing a durable event.
@@ -1638,12 +1673,17 @@ impl Engine {
                 _ = tick.tick() => {
                     // Active time reaches the journal even when nothing happens.
                     for active in self.active.values() {
-                        active.journal.save();
+                        let _ = active.journal.save();
                     }
                 }
                 _ = watch_tick.tick() => {
                     self.check_stalls();
                     self.poll_sources();
+                }
+            }
+            for active in self.active.values() {
+                if active.journal.failure().is_some() {
+                    let _ = active.stop.send(true);
                 }
             }
             self.schedule();
@@ -1801,17 +1841,20 @@ impl Engine {
             && active.tracker.is_silent()
         {
             active.tracker.restarted(now);
-            active.restart.send_modify(|count| *count += 1);
             if active.held {
                 // The run cut off by a restart goes on: its time counts again.
                 active.held = false;
                 active.journal.go();
-                active.journal.save();
+                if active.journal.save().is_err() {
+                    let _ = active.stop.send(true);
+                    return;
+                }
                 let _ = self.hub.update_work(Self::by(), task, |_, work| {
                     work.interrupted_step = None;
                     Ok(())
                 });
             }
+            active.restart.send_modify(|count| *count += 1);
             self.clear_silent(task);
         }
     }
@@ -1859,7 +1902,7 @@ impl Engine {
             let department = dept.id.clone();
             tokio::task::spawn_blocking(move || {
                 let polls = sources::poll(&*gh, &department, &source, now);
-                let _ = tx.send(Cmd::Polled(department, polls));
+                let _ = tx.blocking_send(Cmd::Polled(department, polls));
             });
         }
     }
@@ -1976,7 +2019,7 @@ impl Engine {
                 delivery::Opened::NothingToHandOver => None,
             })
             .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(Cmd::Delivered(task_id, outcome));
+            let _ = tx.blocking_send(Cmd::Delivered(task_id, outcome));
         });
     }
 
@@ -2066,7 +2109,7 @@ impl Engine {
             let _ = std::fs::create_dir_all(&dir);
             let result = delivery::post_comment(&*gh, &event, &text, &dir)
                 .map_err(|error| format!("{error:#}"));
-            let _ = tx.send(Cmd::Commented(task, result));
+            let _ = tx.blocking_send(Cmd::Commented(task, result));
         });
     }
 
@@ -2162,7 +2205,7 @@ impl Engine {
         );
         let ts_ms = now_ms();
         let month = ledger::month_of(ts_ms);
-        let (before, after) = self.ledger.record(ledger::Entry {
+        let ((before, after), saved) = self.ledger.record(ledger::Entry {
             ts_ms,
             month: month.clone(),
             department: meta.department.clone(),
@@ -2196,6 +2239,13 @@ impl Engine {
                 work.output_tokens += output;
                 Ok(())
             });
+        }
+        if saved.is_err() {
+            self.stop(&task, StopReason::Storage);
+            self.notify(
+                "Расход не записан",
+                format!("Задача {task}: не удалось сохранить расход в журнале. Проверьте диск и права доступа."),
+            );
         }
         let Some(dept) = home.departments.get(&department) else {
             return;
@@ -2456,7 +2506,7 @@ impl Engine {
         let timeout = Duration::from_secs(dept.limits.timeout_mins * 60)
             .saturating_sub(Duration::from_millis(state.active_ms));
         let journal = crate::runstate::Journal::new(run_dir.clone(), state, !hold);
-        journal.save();
+        journal.save()?;
         if let Some(resume) = &resume {
             crate::diag::diag(
                 "INFO",
@@ -2610,11 +2660,13 @@ impl Engine {
             for handle in handles {
                 let _ = handle.await;
             }
-            let _ = tx.send(Cmd::Finished(Finished {
-                task: task_id,
-                result,
-                history,
-            }));
+            let _ = tx
+                .send(Cmd::Finished(Finished {
+                    task: task_id,
+                    result,
+                    history,
+                }))
+                .await;
         });
         Ok(())
     }
@@ -2666,6 +2718,24 @@ impl Engine {
         };
         self.agents.retain(|_, meta| meta.task != finished.task);
         self.shared.lock().unwrap().running.remove(&finished.task);
+        let storage_failure = active.journal.failure().or_else(|| {
+            (active.reason.get() == Some(StopReason::Storage))
+                .then(|| "Расход не записан в журнал".to_owned())
+        });
+        if let Some(reason) = storage_failure {
+            let _ = self.hub.update_work(Self::by(), &finished.task, |_, work| {
+                work.state = WorkState::Stuck;
+                work.stuck_reason = Some(reason);
+                work.silent_since_ms = None;
+                work.interrupted_step = None;
+                if let Some(run) = work.runs.last_mut() {
+                    run.finished_ms = Some(now_ms());
+                    run.outcome = "storage_error".into();
+                }
+                Ok(())
+            });
+            return;
+        }
         if finished.result.is_err() && active.reason.get() == Some(StopReason::Shutdown) {
             // A graceful stop of the server: the task stays "running" with
             // its journal, and the next start continues it like after a crash.
@@ -2860,6 +2930,7 @@ impl Engine {
                     ),
                     Some(StopReason::Month) => "кончился месячный лимит отдела".to_owned(),
                     Some(StopReason::Shutdown) => "сервер остановлен".to_owned(),
+                    Some(StopReason::Storage) => "Расход не записан в журнал".to_owned(),
                     Some(StopReason::Stalled) if active.held => format!(
                         "прерван перезапуском сервера на шаге {}, остановлено вами",
                         active.journal.state.borrow().checkpoint.step
@@ -4201,6 +4272,39 @@ mod tests {
         edit(&mut state);
         crate::runstate::save(&run_dir(&home.root, &task.id), &state).unwrap();
         task.id
+    }
+
+    #[test]
+    fn a_checkpoint_write_failure_stops_the_run_before_the_next_prompt() {
+        let dir = temp();
+        let hub = Hub::new();
+        let (env, prompts) = recording(false);
+        block_on(async {
+            let home = home_with(&dir, crate::department::tests::SAMPLE);
+            let runs = Runs::start(hub.clone(), home, Ledger::memory(), env);
+            let task = runs
+                .create(
+                    AgentId::from("owner"),
+                    NewWork {
+                        title: "Проверка записи".into(),
+                        text: "x".into(),
+                        department: "pr".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let folder = run_dir(&dir, &task.id);
+            std::fs::create_dir_all(folder.join(crate::runstate::FILE)).unwrap();
+            wait_until("storage error", || {
+                hub.task(&task.id)
+                    .and_then(|task| task.work)
+                    .and_then(|work| work.stuck_reason)
+                    .is_some_and(|reason| reason.contains("не записан"))
+            })
+            .await;
+            assert!(prompts.lock().unwrap().is_empty());
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

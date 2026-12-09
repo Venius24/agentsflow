@@ -681,6 +681,8 @@ impl Bridge {
                     .is_some_and(|runs| runs.stop(id));
                 Ok(if stopped {
                     tr(self.language(chat), "Останавливаю")
+                } else if self.control.as_ref().and_then(|c| c.runs.as_ref()).is_some_and(|runs| runs.command_queue_full()) {
+                    tr(self.language(chat), "Очередь команд заполнена. Повторите позже.")
                 } else {
                     tr(self.language(chat), "Задача уже не выполняется")
                 })
@@ -703,6 +705,9 @@ impl Bridge {
                     ("ss", true) => tr(self.language(chat), "Останавливаю"),
                     ("cp", true) => tr(self.language(chat), "Публикую комментарий"),
                     ("cd", true) => tr(self.language(chat), "Комментарий не нужен"),
+                    (_, false) if runs.is_some_and(|runs| runs.command_queue_full()) => {
+                        tr(self.language(chat), "Очередь команд заполнена. Повторите позже.")
+                    }
                     _ => tr(self.language(chat), "Запуск уже не идёт"),
                 })
             }
@@ -926,7 +931,7 @@ impl Bridge {
         let (title, description) = text
             .split_once('|')
             .map_or((text, ""), |(a, b)| (a.trim(), b.trim()));
-        match self.hub.create_task(
+        match self.hub.create_task_named(
             AgentId::orchestrator(),
             NewTask {
                 title: title.to_owned(),
@@ -935,6 +940,7 @@ impl Bridge {
                 status: None,
                 labels: Vec::new(),
             },
+            self.update_key.as_deref(),
         ) {
             Ok(task) => {
                 let (text, rows) = self.task_card(
@@ -947,7 +953,15 @@ impl Bridge {
                 );
                 self.show(chat, existing, text, rows).await;
             }
-            Err(error) => self.queue(chat, &task_error_text(&error, self.language(chat)), None),
+            Err(error) => {
+                if error == TaskError::Invalid(crate::hub::TASK_SAVE_ERROR)
+                    && self.update_key.is_some()
+                {
+                    self.retry_update = true;
+                } else {
+                    self.queue(chat, &task_error_text(&error, self.language(chat)), None);
+                }
+            }
         }
     }
 
@@ -2081,7 +2095,12 @@ impl Bridge {
         }
         let message = input.message;
         match input.kind {
-            InputKind::NewTask => self.create_task_from(chat, None, text).await,
+            InputKind::NewTask => {
+                self.create_task_from(chat, None, text).await;
+                if self.retry_update {
+                    self.inputs.insert(chat, input);
+                }
+            }
             InputKind::ReturnNote(id) => {
                 let returned = self
                     .control

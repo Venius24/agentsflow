@@ -13,7 +13,7 @@ use crate::{
 use agentsflow_events::{
     AgentId, DepartmentProposal, Event, Question, Risk, TaskSnapshot, WorkState,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,16 +33,18 @@ const DIALOG_FILE: &str = "dialog.jsonl";
 /// Exchanges of the conversation each session gets; every session starts fresh.
 const DIALOG_TURNS: usize = 6;
 const DIALOG_TEXT: usize = 600;
+pub(crate) const INBOX_SAVE_ERROR: &str = "Не удалось сохранить задание. Проверьте диск.";
 
 #[derive(Clone)]
 pub struct Orchestrator {
-    tx: mpsc::UnboundedSender<Trigger>,
+    tx: mpsc::Sender<Trigger>,
+    inbox: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Trigger {
     /// Text of the owner and the files sent with it.
-    Owner(String, Vec<String>),
+    Owner(String, Vec<String>, Option<String>),
     Review(String),
     /// A department run ordered work from another department.
     Request {
@@ -55,28 +57,30 @@ enum Trigger {
 
 impl Orchestrator {
     pub fn start(runs: Runs, env: RunEnv) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(32);
+        let inbox = runs.home().state_dir().join("telegram-pending");
         let engine = Engine {
             runs,
             env,
             queue: VecDeque::new(),
             seen: HashSet::new(),
             session: String::new(),
+            inbox: inbox.clone(),
         };
         tokio::task::spawn_local(engine.run(rx));
-        Self { tx }
+        Self { tx, inbox }
     }
 
     /// A free-form message of the owner: tasks, answers, anything.
     /// An order of a department run, filed as a task of another department.
     pub fn request(&self, parent: &str, text: &str, files: Vec<String>) -> Result<(), String> {
         self.tx
-            .send(Trigger::Request {
+            .try_send(Trigger::Request {
                 parent: parent.to_owned(),
                 text: text.to_owned(),
                 files,
             })
-            .map_err(|_| "оркестратор остановлен".to_owned())
+            .map_err(queue_error)
     }
 
     #[cfg(test)]
@@ -91,9 +95,53 @@ impl Orchestrator {
             return Err("пустое сообщение".into());
         }
         self.tx
-            .send(Trigger::Owner(text.to_owned(), files))
-            .map_err(|_| "оркестратор остановлен".to_owned())
+            .try_send(Trigger::Owner(text.to_owned(), files, None))
+            .map_err(queue_error)
     }
+
+    pub fn telegram(&self, text: &str, files: Vec<String>, key: &str) -> Result<(), String> {
+        use std::io::Write;
+
+        let path = self.inbox.join(key);
+        if path.is_file() {
+            return Ok(());
+        }
+        if std::fs::read_dir(&self.inbox)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_none())
+            .take(32)
+            .count() >= 32
+        {
+            return Err("Очередь оркестратора заполнена. Повторите позже.".into());
+        }
+        let permit = self.tx.try_reserve().map_err(queue_error)?;
+        let tmp = path.with_extension("tmp");
+        let saved = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.inbox)?;
+            let mut file = std::fs::File::create(&tmp)?;
+            serde_json::to_writer(&mut file, &(text, &files))?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(error) = saved {
+            crate::server_diag!("telegram: не записано входящее задание {key}: {error}");
+            return Err(INBOX_SAVE_ERROR.into());
+        }
+        permit.send(Trigger::Owner(text.to_owned(), files, Some(key.to_owned())));
+        Ok(())
+    }
+}
+
+fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> String {
+    match error {
+        mpsc::error::TrySendError::Full(_) => "Очередь оркестратора заполнена. Повторите позже.",
+        mpsc::error::TrySendError::Closed(_) => "оркестратор остановлен",
+    }
+    .into()
 }
 
 struct Engine {
@@ -105,11 +153,35 @@ struct Engine {
     /// Id of the current session: unique across restarts, so the ledger and
     /// the page never mix two sessions.
     session: String,
+    inbox: std::path::PathBuf,
 }
 
 impl Engine {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Trigger>) {
+    async fn run(mut self, mut rx: mpsc::Receiver<Trigger>) {
         let (_, mut events) = self.runs.hub().subscribe();
+        match std::fs::read_dir(&self.inbox) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let key = entry.file_name().to_string_lossy().into_owned();
+                    if !key.strip_prefix("tg-").is_some_and(|id| {
+                        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+                    }) {
+                        continue;
+                    }
+                    match std::fs::read(entry.path())
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<(String, Vec<String>)>(&bytes).ok())
+                    {
+                        Some((text, files)) => {
+                            self.handle(Trigger::Owner(text, files, Some(key)), &mut events).await;
+                        }
+                        None => crate::server_diag!("telegram: входящее задание {key} не читается"),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => crate::server_diag!("telegram: входящая очередь не читается: {error}"),
+        }
         for task in self.runs.hub().tasks(false) {
             self.observe(&task);
         }
@@ -128,7 +200,7 @@ impl Engine {
                     Err(RecvError::Closed) => break,
                 },
             }
-            while let Ok(trigger) = rx.try_recv() {
+            while self.queue.len() < 32 && let Ok(trigger) = rx.try_recv() {
                 self.queue.push_back(trigger);
             }
         }
@@ -137,16 +209,16 @@ impl Engine {
     /// Consecutive owner messages go to one session.
     fn next_trigger(&mut self) -> Option<Trigger> {
         let first = self.queue.pop_front()?;
-        let Trigger::Owner(mut text, mut files) = first else {
+        let Trigger::Owner(mut text, mut files, None) = first else {
             return Some(first);
         };
-        while let Some(Trigger::Owner(more, more_files)) = self.queue.front() {
+        while let Some(Trigger::Owner(more, more_files, None)) = self.queue.front() {
             text.push_str("\n\n");
             text.push_str(more);
             files.extend(more_files.iter().cloned());
             self.queue.pop_front();
         }
-        Some(Trigger::Owner(text, files))
+        Some(Trigger::Owner(text, files, None))
     }
 
     fn on_event(&mut self, agent: AgentId, event: Event) {
@@ -173,7 +245,7 @@ impl Engine {
         if !self.seen.insert((task.id.clone(), work.runs.len())) {
             return;
         }
-        if self.runs.home().config.orchestrator.enabled {
+        if self.runs.home().config.orchestrator.enabled && self.queue.len() < 32 {
             self.queue.push_back(Trigger::Review(task.id.clone()));
         } else {
             let _ = self.runs.to_owner(AgentId::from(FROM), &task.id);
@@ -192,7 +264,7 @@ impl Engine {
             &home.config.prices,
         );
         let ts_ms = now_ms();
-        self.runs.ledger().record(ledger::Entry {
+        let (_, saved) = self.runs.ledger().record(ledger::Entry {
             ts_ms,
             month: ledger::month_of(ts_ms),
             department: "orchestrator".into(),
@@ -205,6 +277,12 @@ impl Engine {
             usd,
             source: source.into(),
         });
+        if saved.is_err() {
+            self.tell(
+                "Расход оркестратора не записан",
+                "Проверьте диск и права доступа к журналу расходов.".into(),
+            );
+        }
     }
 
     async fn handle(
@@ -212,6 +290,31 @@ impl Engine {
         trigger: Trigger,
         events: &mut tokio::sync::broadcast::Receiver<agentsflow_events::Envelope>,
     ) {
+        let receipt = match &trigger {
+            Trigger::Owner(_, _, Some(key)) => Some(self.inbox.join(key)),
+            _ => None,
+        };
+        if receipt.as_ref().is_some_and(|path| !path.is_file()) {
+            return;
+        }
+        let keep = self.process(trigger, events).await;
+        if !keep && let Some(path) = receipt {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(path.with_extension("plan"));
+                }
+                Err(error) => {
+                    crate::server_diag!("telegram: не удалено обработанное входящее задание: {error}");
+                }
+            }
+        }
+    }
+
+    async fn process(
+        &mut self,
+        trigger: Trigger,
+        events: &mut tokio::sync::broadcast::Receiver<agentsflow_events::Envelope>,
+    ) -> bool {
         let home = self.runs.home();
         if !home.config.orchestrator.enabled {
             if let Trigger::Owner(..) = trigger {
@@ -227,7 +330,7 @@ impl Engine {
                     "оркестратор выключен, заказ не оформлен",
                 );
             }
-            return;
+            return false;
         }
         if let Trigger::Review(id) = &trigger {
             // The owner may have acted while it waited in the queue.
@@ -238,17 +341,57 @@ impl Engine {
                 .and_then(|task| task.work)
                 .is_some_and(|work| work.state == WorkState::Review && !work.owner_review);
             if !still {
-                return;
+                return false;
             }
         }
-        let prompt = prompt(&home, &self.runs.hub().tasks(false), &trigger);
-        self.session = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
-        let reply = self.call(&home, prompt).await;
-        // Usage events of the session arrive before it finishes; drain them.
-        while let Ok(envelope) = events.try_recv() {
-            self.on_event(envelope.agent, envelope.event);
-        }
-        let outcome = reply.and_then(|text| parse_plan(&text));
+        let plan_path = match &trigger {
+            Trigger::Owner(_, _, Some(key)) => Some(self.inbox.join(key).with_extension("plan")),
+            _ => None,
+        };
+        let outcome = if let Some(path) = plan_path.as_ref().filter(|path| path.exists()) {
+            match std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            {
+                Ok(plan) => Ok(plan),
+                Err(error) => {
+                    crate::server_diag!("telegram: сохранённый план не читается: {error}");
+                    self.tell(
+                        "Задание ждёт восстановления",
+                        "Сохранённый план не читается. Проверьте журнал шлюза.".into(),
+                    );
+                    return true;
+                }
+            }
+        } else {
+            let prompt = prompt(&home, &self.runs.hub().tasks(false), &trigger);
+            self.session = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
+            let reply = self.call(&home, prompt).await;
+            // Usage events of the session arrive before it finishes; drain them.
+            while let Ok(envelope) = events.try_recv() {
+                self.on_event(envelope.agent, envelope.event);
+            }
+            let outcome = reply.and_then(|text| parse_plan(&text));
+            if let (Ok(plan), Some(path)) = (&outcome, &plan_path) {
+                let saved = (|| -> std::io::Result<()> {
+                    let temp = path.with_extension("plan.tmp");
+                    let mut file = std::fs::File::create(&temp)?;
+                    serde_json::to_writer(&mut file, plan)?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(temp, path)
+                })();
+                if let Err(error) = saved {
+                    crate::server_diag!("telegram: план задания не записан: {error}");
+                    self.tell(
+                        "Задание ждёт восстановления",
+                        "Не удалось сохранить план. Проверьте диск.".into(),
+                    );
+                    return true;
+                }
+            }
+            outcome
+        };
         let kind = match &trigger {
             Trigger::Owner(..) => "сообщение".to_owned(),
             Trigger::Review(id) => format!("приёмка {id}"),
@@ -278,9 +421,12 @@ impl Engine {
                     }
                     body.push_str(&report.join("\n"));
                 }
-                if let Trigger::Owner(text, _) = &trigger {
+                if let Trigger::Owner(text, ..) = &trigger {
                     remember(&home, text, &body);
                 }
+                let storage_failed = report
+                    .iter()
+                    .any(|line| line.ends_with(crate::hub::TASK_SAVE_ERROR));
                 if !body.is_empty() {
                     let subject = match &trigger {
                         Trigger::Owner(..) => "Разобрал сообщение",
@@ -289,8 +435,9 @@ impl Engine {
                     };
                     self.tell(subject, body);
                 }
+                return storage_failed;
             }
-            (Err(error), Trigger::Owner(text, _)) => self.tell(
+            (Err(error), Trigger::Owner(text, ..)) => self.tell(
                 "Не смог разобрать сообщение",
                 format!(
                     "{error}\n\nСообщение: {}\nПовторите его или создайте задачу вручную.",
@@ -308,6 +455,7 @@ impl Engine {
                 );
             }
         }
+        false
     }
 
     async fn call(&self, home: &Home, prompt: String) -> Result<String, String> {
@@ -563,7 +711,7 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
         }
     }
     match trigger {
-        Trigger::Owner(text, files) => {
+        Trigger::Owner(text, files, _) => {
             out.push_str("\n# Сообщение хозяина\n\n");
             out.push_str(text.trim());
             if !files.is_empty() {
@@ -689,7 +837,7 @@ fn fail_request(runs: &Runs, parent: &str, reason: &str) {
         });
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Plan {
     #[serde(default)]
     message: String,
@@ -697,7 +845,7 @@ struct Plan {
     actions: Vec<Action>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct NewTask {
     #[serde(default)]
     key: Option<String>,
@@ -720,7 +868,7 @@ struct NewTask {
     repo: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Action {
     CreateTask(NewTask),
@@ -884,9 +1032,10 @@ fn handed_files(home: &Home, id: &str, work: &agentsflow_events::WorkInfo) -> Ve
 fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
     let by = AgentId::from(FROM);
     let source = match trigger {
-        Trigger::Owner(..) => "owner",
-        Trigger::Review(_) => "orchestrator",
-        Trigger::Request { .. } => "request",
+        Trigger::Owner(_, _, Some(key)) => format!("telegram:{key}"),
+        Trigger::Owner(..) => "owner".into(),
+        Trigger::Review(_) => "orchestrator".into(),
+        Trigger::Request { .. } => "request".into(),
     };
     // An order: the new tasks belong to the ordering task, never go up the
     // chain and spend what is left of its budget.
@@ -910,7 +1059,7 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
         _ => None,
     };
     let attachments = match trigger {
-        Trigger::Owner(_, files) | Trigger::Request { files, .. } => files.clone(),
+        Trigger::Owner(_, files, _) | Trigger::Request { files, .. } => files.clone(),
         Trigger::Review(id) => runs
             .hub()
             .task(id)
@@ -933,8 +1082,10 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
             Action::CreateTask(_) | Action::ProposeDepartment { .. }
         )
     });
+    let mut task_number = 0;
     let mut create =
         |task: NewTask, proposal: Option<DepartmentProposal>, report: &mut Vec<String>| {
+            task_number += 1;
             let depends_on = task
                 .depends_on
                 .iter()
@@ -1001,7 +1152,11 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
                 depends_on,
                 budget_usd,
                 parent,
-                source: source.into(),
+                source: if source.starts_with("telegram:") {
+                    format!("{source}:{task_number}")
+                } else {
+                    source.clone()
+                },
                 questions,
                 proposal,
                 small: task.size.as_deref() == Some("small"),
@@ -1177,6 +1332,24 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn repeated_telegram_message_creates_each_planned_task_once() {
+        let reply = r#"{"actions":[
+            {"type":"create_task","title":"Первая","text":"x","department":"general","questions":["?"]},
+            {"type":"create_task","title":"Вторая","text":"y","department":"general","questions":["?"]}
+        ]}"#;
+        with_orchestrator(reply, async |orchestrator, runs, hub, _| {
+            orchestrator.telegram("сделай два дела", vec![], "tg-12-42").unwrap();
+            orchestrator.telegram("сделай два дела", vec![], "tg-12-42").unwrap();
+            wait_mail(&hub, "Разобрал сообщение").await;
+            assert_eq!(hub.tasks(false).len(), 2);
+            // Simulate a crash after the plan was applied but before its receipt was removed.
+            let trigger = Trigger::Owner("сделай два дела".into(), vec![], Some("tg-12-42".into()));
+            apply(&runs, &trigger, parse_plan(reply).unwrap().actions);
+            assert_eq!(hub.tasks(false).len(), 2);
+        });
+    }
+
+    #[test]
     fn plans_parse_from_fences_and_braces() {
         let fenced = "Вот план:\n```json\n{\"message\":\"ок\",\"actions\":[{\"type\":\"accept\",\"task\":\"t1\"}]}\n```";
         let plan = parse_plan(fenced).unwrap();
@@ -1265,6 +1438,7 @@ mod tests {
             &Trigger::Owner(
                 "сравни".into(),
                 vec![".agentsflow/inbox/ab12/цены.xlsx".into()],
+                None,
             ),
         );
         assert!(text.contains("- цены.xlsx"));
@@ -1381,7 +1555,7 @@ mod tests {
                     task: "нет-такой".into(),
                 },
             ];
-            let trigger = Trigger::Owner("покажи".into(), vec![]);
+            let trigger = Trigger::Owner("покажи".into(), vec![], None);
             let report = apply(&runs, &trigger, actions);
             let mail = hub
                 .mail_all()
@@ -1452,7 +1626,7 @@ mod tests {
         let text = prompt(
             &home,
             &[task],
-            &Trigger::Owner("покажи итог".into(), vec![]),
+            &Trigger::Owner("покажи итог".into(), vec![], None),
         );
         assert!(
             text.contains("Недавно закрытые") && text.contains("`t1`"),

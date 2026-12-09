@@ -6,7 +6,7 @@ use agentsflow_events::AgentKind;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::Write,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -36,6 +36,7 @@ struct Inner {
     path: Option<PathBuf>,
     months: HashMap<(String, String), f64>,
     tokens: HashMap<(String, String), Tokens>,
+    unreadable: usize,
 }
 
 /// Tokens of a month: what the dollars stand for, and the only measure of
@@ -51,11 +52,11 @@ pub struct Tokens {
 
 impl Tokens {
     fn add(&mut self, entry: &Entry) {
-        self.input += entry.input_tokens;
-        self.output += entry.output_tokens;
+        self.input = self.input.saturating_add(entry.input_tokens);
+        self.output = self.output.saturating_add(entry.output_tokens);
         if entry.source == "none" {
-            self.unpriced_input += entry.input_tokens;
-            self.unpriced_output += entry.output_tokens;
+            self.unpriced_input = self.unpriced_input.saturating_add(entry.input_tokens);
+            self.unpriced_output = self.unpriced_output.saturating_add(entry.output_tokens);
         }
     }
 }
@@ -126,6 +127,7 @@ impl Ledger {
                 path: None,
                 months: HashMap::new(),
                 tokens: HashMap::new(),
+                unreadable: 0,
             })),
         }
     }
@@ -133,41 +135,117 @@ impl Ledger {
     pub fn open(path: &Path) -> Self {
         let mut months = HashMap::new();
         let mut tokens: HashMap<_, Tokens> = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                if let Ok(entry) = serde_json::from_str::<Entry>(line) {
-                    let key = (entry.month.clone(), entry.department.clone());
-                    tokens.entry(key.clone()).or_default().add(&entry);
-                    *months.entry(key).or_default() += entry.usd;
+        let mut damaged = 0;
+        let mut unreadable = 0;
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                for line in BufReader::new(file).split(b'\n') {
+                    let Ok(mut line) = line else {
+                        damaged += 1;
+                        unreadable += 1;
+                        break;
+                    };
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let entry = serde_json::from_slice::<Entry>(&line).or_else(|error| {
+                        damaged += 1;
+                        if error.is_eof() {
+                            line.push(b'}');
+                        }
+                        #[derive(Deserialize)]
+                        struct Amount {
+                            month: String,
+                            department: String,
+                            usd: f64,
+                            input_tokens: Option<u64>,
+                            output_tokens: Option<u64>,
+                            source: Option<String>,
+                        }
+                        let amount: Amount = serde_json::from_slice(&line)?;
+                        Ok::<_, serde_json::Error>(Entry {
+                            ts_ms: 0,
+                            month: amount.month,
+                            department: amount.department,
+                            task: String::new(),
+                            run: String::new(),
+                            agent: String::new(),
+                            model: None,
+                            input_tokens: amount.input_tokens.unwrap_or_default(),
+                            output_tokens: amount.output_tokens.unwrap_or_default(),
+                            usd: amount.usd,
+                            source: amount.source.unwrap_or_default(),
+                        })
+                    });
+                    match entry {
+                        Ok(entry) if entry.usd.is_finite() && entry.usd >= 0.0 => {
+                            let key = (entry.month.clone(), entry.department.clone());
+                            tokens.entry(key.clone()).or_default().add(&entry);
+                            *months.entry(key).or_default() += entry.usd;
+                        }
+                        Ok(_) => {
+                            damaged += 1;
+                            unreadable += 1;
+                        }
+                        Err(_) => unreadable += 1,
+                    }
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                crate::server_diag!("Не удалось прочитать журнал расходов: {error}");
+                damaged += 1;
+                unreadable += 1;
+            }
+        }
+        if damaged > 0 {
+            crate::server_diag!(
+                "Журнал расходов: повреждено записей: {damaged}, расход не удалось восстановить: {unreadable}"
+            );
         }
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 path: Some(path.to_path_buf()),
                 months,
                 tokens,
+                unreadable,
             })),
         }
     }
 
     /// Records a turn and returns the department total for its month before
     /// and after it.
-    pub fn record(&self, entry: Entry) -> (f64, f64) {
+    pub fn unreadable(&self) -> usize {
+        self.inner.lock().unwrap().unreadable
+    }
+
+    pub fn record(&self, entry: Entry) -> ((f64, f64), std::io::Result<()>) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(path) = &inner.path {
-            let result = std::fs::OpenOptions::new()
+        let saved = if let Some(path) = &inner.path {
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .read(true)
                 .open(path)
                 .and_then(|mut file| {
+                    if file.metadata()?.len() > 0 {
+                        file.seek(SeekFrom::End(-1))?;
+                        let mut last = [0];
+                        file.read_exact(&mut last)?;
+                        if last[0] != b'\n' {
+                            file.write_all(b"\n")?;
+                        }
+                    }
                     let mut line = serde_json::to_vec(&entry).map_err(std::io::Error::other)?;
                     line.push(b'\n');
-                    file.write_all(&line)
-                });
-            if let Err(error) = result {
-                crate::server_diag!("ledger write failed: {error}");
-            }
+                    file.write_all(&line)?;
+                    file.sync_data()
+                })
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &saved {
+            crate::server_diag!("Расход {} не записан в журнал: {error}", entry.department);
         }
         inner
             .tokens
@@ -180,7 +258,7 @@ impl Ledger {
             .or_default();
         let before = *total;
         *total += entry.usd;
-        (before, *total)
+        ((before, *total), saved)
     }
 
     pub fn month_total(&self, month: &str, department: &str) -> f64 {
@@ -290,9 +368,11 @@ mod tests {
             usd,
             source: if usd > 0.0 { "cli" } else { "none" }.into(),
         };
-        assert_eq!(ledger.record(entry(1.0)), (0.0, 1.0));
-        assert_eq!(ledger.record(entry(0.5)), (1.0, 1.5));
-        assert_eq!(ledger.record(entry(0.0)), (1.5, 1.5));
+        for (usd, expected) in [(1.0, (0.0, 1.0)), (0.5, (1.0, 1.5)), (0.0, (1.5, 1.5))] {
+            let (totals, saved) = ledger.record(entry(usd));
+            saved.unwrap();
+            assert_eq!(totals, expected);
+        }
         let reopened = Ledger::open(&path);
         assert_eq!(reopened.month_total("2026-11", "pr"), 1.5);
         assert_eq!(reopened.month("2026-11")["pr"], 1.5);
@@ -304,6 +384,15 @@ mod tests {
         };
         assert_eq!(reopened.month_tokens("2026-11")["pr"], tokens);
         assert_eq!(ledger.month_tokens("2026-11")["pr"], tokens);
+
+        let mut raw = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        raw.write_all(b"invalid json\n{\"month\":\"2026-11\",\"department\":\"pr\",\"usd\":2.0").unwrap();
+        drop(raw);
+        let repaired = Ledger::open(&path);
+        assert_eq!(repaired.unreadable(), 1);
+        assert_eq!(repaired.month_total("2026-11", "pr"), 3.5);
+        repaired.record(entry(1.0)).1.unwrap();
+        assert_eq!(Ledger::open(&path).month_total("2026-11", "pr"), 4.5);
         std::fs::remove_file(path).unwrap();
     }
 }

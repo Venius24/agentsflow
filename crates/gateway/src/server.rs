@@ -1178,7 +1178,14 @@ async fn run_session(
             runs.set_orchestrator(crate::orchestrator::Orchestrator::start(runs.clone(), env));
             Some(runs)
         }
-        None => None,
+        None => {
+            if options.telegram.is_some() {
+                let state_dir = options.cwd.join(".agentsflow");
+                std::fs::create_dir_all(&state_dir)?;
+                runtime.hub.set_board_file(&state_dir.join("telegram-board.json"))?;
+            }
+            None
+        }
     };
     let manager = Manager::new(
         runtime.hub.clone(),
@@ -1233,6 +1240,7 @@ async fn run_session(
                 announce,
                 runs: runs.clone(),
             }),
+            options.cwd.join(".agentsflow"),
             telegram_stop,
         ))
     });

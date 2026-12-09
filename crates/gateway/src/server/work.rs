@@ -147,9 +147,14 @@ pub(super) async fn stop_task(
     if runs.stop(&id) {
         Json(json!({"ok":true})).into_response()
     } else {
+        let error = if runs.command_queue_full() {
+            "Очередь команд заполнена. Повторите позже."
+        } else {
+            "задача не выполняется"
+        };
         (
             StatusCode::CONFLICT,
-            Json(json!({"error":"задача не выполняется"})),
+            Json(json!({"error":error})),
         )
             .into_response()
     }
@@ -181,9 +186,14 @@ pub(super) async fn supervise_task(
     if done {
         Json(json!({"ok":true})).into_response()
     } else if known {
+        let error = if runs.command_queue_full() {
+            "Очередь команд заполнена. Повторите позже."
+        } else {
+            "запуск уже не идёт"
+        };
         (
             StatusCode::CONFLICT,
-            Json(json!({"error":"запуск уже не идёт"})),
+            Json(json!({"error":error})),
         )
             .into_response()
     } else {

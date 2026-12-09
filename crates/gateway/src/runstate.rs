@@ -172,6 +172,7 @@ pub struct Journal {
     base_ms: Cell<u64>,
     /// Since when the run is going; `None` while it waits for the owner.
     since: Cell<Option<Instant>>,
+    failure: RefCell<Option<String>>,
 }
 
 impl Journal {
@@ -182,6 +183,7 @@ impl Journal {
             state: RefCell::new(state),
             base_ms: Cell::new(base_ms),
             since: Cell::new(going.then(Instant::now)),
+            failure: RefCell::new(None),
         })
     }
 
@@ -199,18 +201,29 @@ impl Journal {
         }
     }
 
-    /// Writes the journal; a failure is logged, the run goes on.
-    pub fn save(&self) {
+    pub fn failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
+    }
+
+    /// Latch the first failure so a later successful write cannot hide it.
+    pub fn save(&self) -> anyhow::Result<()> {
+        if let Some(error) = self.failure() {
+            anyhow::bail!("{error}");
+        }
         let mut state = self.state.borrow_mut();
         state.active_ms = self.active_ms();
         if let Err(error) = save(&self.dir, &state) {
-            crate::server_diag!("журнал запуска {} не записан: {error}", state.task);
+            let message = format!("Журнал запуска {} не записан: {error}", state.task);
+            crate::server_diag!("{message}");
+            *self.failure.borrow_mut() = Some(message.clone());
+            anyhow::bail!("{message}");
         }
+        Ok(())
     }
 
     /// A step transition of the workflow. A new step (or a new round of the
     /// same one) starts its own count of interruptions.
-    pub fn checkpoint(&self, checkpoint: &Checkpoint) {
+    pub fn checkpoint(&self, checkpoint: &Checkpoint) -> anyhow::Result<()> {
         {
             let mut state = self.state.borrow_mut();
             if state.checkpoint.count != checkpoint.count
@@ -220,7 +233,7 @@ impl Journal {
             }
             state.checkpoint = checkpoint.clone();
         }
-        self.save();
+        self.save()
     }
 
     /// Mirrors the outward flag of the silence tracker; written when it changes.
@@ -232,7 +245,7 @@ impl Journal {
             changed
         };
         if changed {
-            self.save();
+            let _ = self.save();
         }
     }
 
@@ -243,13 +256,13 @@ impl Journal {
             state.input_tokens += input;
             state.output_tokens += output;
         }
-        self.save();
+        let _ = self.save();
     }
 
     /// The server stops gracefully: keep the journal for the next start.
     pub fn stopped_gracefully(&self) {
         self.state.borrow_mut().graceful = true;
-        self.save();
+        let _ = self.save();
     }
 
     pub fn clear(&self) {
@@ -323,6 +336,17 @@ mod tests {
     }
 
     #[test]
+    fn failed_checkpoint_stays_failed_even_after_the_path_is_fixed() {
+        let path = dir();
+        fs::write(&path, b"not a directory").unwrap();
+        let journal = Journal::new(path.clone(), sample(), true);
+        let error = journal.checkpoint(&Checkpoint::default()).unwrap_err();
+        assert!(error.to_string().contains("не записан"));
+        fs::remove_file(path).unwrap();
+        assert_eq!(journal.save().unwrap_err().to_string(), error.to_string());
+    }
+
+    #[test]
     fn a_half_written_or_foreign_file_is_an_error() {
         let dir = dir();
         fs::create_dir_all(&dir).unwrap();
@@ -355,14 +379,14 @@ mod tests {
         assert!(journal.active_ms() >= 1_520);
         // The same step again keeps its count, the next one starts at zero.
         let same = journal.state.borrow().checkpoint.clone();
-        journal.checkpoint(&same);
+        journal.checkpoint(&same).unwrap();
         assert_eq!(journal.state.borrow().interruptions, 1);
         let next = Checkpoint {
             step: "fix".into(),
             count: 2,
             ..same
         };
-        journal.checkpoint(&next);
+        journal.checkpoint(&next).unwrap();
         assert_eq!(journal.state.borrow().interruptions, 0);
         let saved = load(&dir).unwrap().unwrap();
         assert_eq!(saved.checkpoint.step, "fix");

@@ -33,6 +33,7 @@ pub(super) struct Inbox {
     names: HashSet<String>,
     files: Vec<String>,
     caption: Option<String>,
+    update_key: Option<String>,
     loading: usize,
     pub(super) updated: tokio::time::Instant,
     prompted: bool,
@@ -450,9 +451,14 @@ impl Bridge {
         let Some(attachment) = attachment_of(message) else {
             return false;
         };
-        let caption = message
+        let raw_caption = message
             .get("caption")
-            .and_then(Value::as_str)
+            .and_then(Value::as_str);
+        if raw_caption.is_some_and(|caption| caption.len() > super::UPDATE_TEXT_LIMIT) {
+            self.queue(chat, tr(lang, "Сообщение обрезано до 16 КиБ."), None);
+        }
+        let caption = raw_caption
+            .map(super::limit_update_text)
             .map(str::trim)
             .filter(|caption| !caption.is_empty())
             .map(str::to_owned);
@@ -508,6 +514,7 @@ impl Bridge {
             names: HashSet::new(),
             files: Vec::new(),
             caption: None,
+            update_key: None,
             loading: 0,
             updated: now,
             prompted: false,
@@ -515,12 +522,18 @@ impl Bridge {
         inbox.updated = now;
         inbox.prompted = false;
         if let Some(caption) = caption {
+            if inbox.update_key.is_none() {
+                inbox.update_key = self.update_key.clone();
+            }
             match &mut inbox.caption {
                 Some(text) => {
                     text.push('\n');
                     text.push_str(&caption);
                 }
                 None => inbox.caption = Some(caption),
+            }
+            if let Some(text) = &mut inbox.caption {
+                text.truncate(super::limit_update_text(text).len());
             }
         }
         if inbox.files.len() + inbox.loading >= MAX_BATCH {
@@ -622,14 +635,15 @@ impl Bridge {
             None => inbox.caption = Some(text.to_owned()),
         }
         inbox.updated = tokio::time::Instant::now();
-        // Сверх этого он не уйдёт, а владелец уже ждёт: скажем сразу.
-        if inbox
-            .caption
-            .as_ref()
-            .is_some_and(|c| c.chars().count() > 8000)
-        {
-            inbox.caption = None;
-            self.queue(chat, tr(lang, "Сообщение длиннее 8000 символов"), None);
+        if inbox.update_key.is_none() {
+            inbox.update_key = self.update_key.clone();
+        }
+        if let Some(caption) = &mut inbox.caption {
+            let len = super::limit_update_text(caption).len();
+            if len < caption.len() {
+                caption.truncate(len);
+                self.queue(chat, tr(lang, "Сообщение обрезано до 16 КиБ."), None);
+            }
         }
         true
     }
@@ -722,19 +736,29 @@ impl Bridge {
         }
         if let Some(caption) = inbox.caption.clone() {
             let files = inbox.files.clone();
-            self.inbox.remove(&chat);
-            let answer = match runs.message_with_files(&caption, files) {
-                Ok(()) => i18n::render(
-                    lang,
-                    "🧭 Принял вместе с файлами ({names}), разбираю…",
-                    &[("names", &names)],
-                ),
+            let key = inbox.update_key.clone();
+            let answer = match runs.owner_message(&caption, files, key.as_deref()) {
+                Ok(()) => {
+                    self.inbox.remove(&chat);
+                    i18n::render(
+                        lang,
+                        "🧭 Принял вместе с файлами ({names}), разбираю…",
+                        &[("names", &names)],
+                    )
+                }
                 Err(error) => i18n::render(
                     lang,
                     "Не получилось: {error}",
                     &[("error", &error.to_string())],
                 ),
             };
+            if let Some(inbox) = self.inbox.get_mut(&chat) {
+                // Keep the batch available for another attempt after a storage or queue error.
+                if inbox.prompted {
+                    return;
+                }
+                inbox.prompted = true;
+            }
             self.queue(chat, &answer, None);
             return;
         }

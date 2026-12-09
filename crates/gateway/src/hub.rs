@@ -44,6 +44,7 @@ struct Data {
     mail_thread_limit: usize,
     mail_enabled: bool,
     tasks: Vec<TaskSnapshot>,
+    replay_mail: Vec<Envelope>,
     stats: Statistics,
     resolution_origins: HashMap<u64, ResolutionOrigin>,
     /// Board file of `serve --home`: the board outlives the bounded event history.
@@ -60,7 +61,7 @@ pub(crate) enum ResolutionOrigin {
     Automatic,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentStats {
     input_tokens: u64,
     output_tokens: u64,
@@ -77,7 +78,7 @@ pub struct AgentStats {
     last_activity_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatsTotals {
     workflows_total: u64,
     workflows_finished: u64,
@@ -86,11 +87,40 @@ pub struct StatsTotals {
     mails_total: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Statistics {
     agents: BTreeMap<AgentId, AgentStats>,
     totals: StatsTotals,
     turns: HashMap<AgentId, u64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ReplayPrefix {
+    compacted_through: u64,
+    stats: Statistics,
+    mail: Vec<MailMsg>,
+    read: HashSet<String>,
+    tasks: Vec<TaskSnapshot>,
+    #[serde(default)]
+    mail_events: Vec<Envelope>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplayHeader<T> {
+    replay_prefix: T,
+}
+
+impl ReplayPrefix {
+    fn record(&mut self, envelope: &Envelope) {
+        self.stats.record(envelope);
+        record_mail(&mut self.mail, &mut self.read, envelope);
+        if matches!(envelope.event, Event::Mail { .. }) {
+            self.mail_events.push(envelope.clone());
+        }
+        if let Event::Task { task } = &envelope.event {
+            store_task(&mut self.tasks, task);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -301,15 +331,35 @@ fn save_board(data: &Data) {
     let Some(path) = &data.board else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    let result = serde_json::to_vec_pretty(&data.tasks)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| std::fs::write(&tmp, bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(error) = result {
+    if let Err(error) = write_board(path, &data.tasks, false) {
         crate::server_diag!("board save failed: {error}");
     }
 }
+
+fn write_board(path: &Path, tasks: &[TaskSnapshot], durable: bool) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut file = File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(tasks)?)?;
+    if durable {
+        file.sync_all()?;
+    }
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+fn persist_task(data: &Data, task: &TaskSnapshot) -> Result<(), TaskError> {
+    if let Some(path) = &data.board {
+        let mut tasks = data.tasks.clone();
+        store_task(&mut tasks, task);
+        if let Err(error) = write_board(path, &tasks, true) {
+            crate::server_diag!("board save failed: {error}");
+            return Err(TaskError::Invalid(TASK_SAVE_ERROR));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) const TASK_SAVE_ERROR: &str = "Не удалось сохранить задачу. Проверьте диск.";
 fn store_task(tasks: &mut Vec<TaskSnapshot>, task: &TaskSnapshot) {
     if let Some(existing) = tasks.iter_mut().find(|item| item.id == task.id) {
         *existing = task.clone();
@@ -321,7 +371,7 @@ fn store_task(tasks: &mut Vec<TaskSnapshot>, task: &TaskSnapshot) {
 
 pub const MAX_THREAD_MAILS: usize = 12;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MailMsg {
     pub id: String,
     pub thread: String,
@@ -353,32 +403,27 @@ impl std::fmt::Display for MailError {
     }
 }
 
-fn mail_state(history: &VecDeque<Envelope>) -> (Vec<MailMsg>, HashSet<String>) {
-    let mut mail = Vec::new();
-    let mut read = HashSet::new();
-    for envelope in history {
-        match &envelope.event {
-            Event::Mail {
-                id,
-                thread,
-                from,
-                to,
-                subject,
-                body,
-            } => mail.push(MailMsg {
-                id: id.clone(),
-                thread: thread.clone(),
-                from: from.clone(),
-                to: to.clone(),
-                subject: subject.clone(),
-                body: body.clone(),
-                seq: envelope.seq,
-            }),
-            Event::MailRead { ids, .. } => read.extend(ids.iter().cloned()),
-            _ => {}
-        }
+fn record_mail(mail: &mut Vec<MailMsg>, read: &mut HashSet<String>, envelope: &Envelope) {
+    match &envelope.event {
+        Event::Mail {
+            id,
+            thread,
+            from,
+            to,
+            subject,
+            body,
+        } => mail.push(MailMsg {
+            id: id.clone(),
+            thread: thread.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            subject: subject.clone(),
+            body: body.clone(),
+            seq: envelope.seq,
+        }),
+        Event::MailRead { ids, .. } => read.extend(ids.iter().cloned()),
+        _ => {}
     }
-    (mail, read)
 }
 
 const HISTORY_LIMIT: usize = 5000;
@@ -521,16 +566,19 @@ fn interrupted(history: &VecDeque<Envelope>) -> Vec<(AgentId, String, Event)> {
     closers
 }
 
-fn compact(path: &Path, history: &VecDeque<Envelope>) -> std::io::Result<()> {
+fn compact(path: &Path, prefix: &ReplayPrefix, history: &VecDeque<Envelope>) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let mut bytes = Vec::new();
+    let mut file = File::create(&tmp)?;
+    serde_json::to_writer(&mut file, &ReplayHeader { replay_prefix: prefix })?;
+    file.write_all(b"\n")?;
     for envelope in history {
-        serde_json::to_writer(&mut bytes, envelope)?;
-        bytes.push(b'\n');
+        serde_json::to_writer(&mut file, envelope)?;
+        file.write_all(b"\n")?;
     }
-    std::fs::write(&tmp, bytes)?;
+    file.sync_all()?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -550,6 +598,7 @@ impl Hub {
                     mail_thread_limit: MAX_THREAD_MAILS,
                     mail_enabled: false,
                     tasks: Vec::new(),
+                    replay_mail: Vec::new(),
                     stats: Statistics::default(),
                     resolution_origins: HashMap::new(),
                     board: None,
@@ -563,8 +612,9 @@ impl Hub {
     }
     pub fn with_log(path: &Path) -> Self {
         let mut history = VecDeque::new();
+        let mut prefix = ReplayPrefix::default();
         let mut seq = 0;
-        let mut lines = 0;
+        let mut compact_needed = false;
         match File::open(path) {
             Ok(file) => {
                 let mut reader = BufReader::new(file);
@@ -574,12 +624,21 @@ impl Hub {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
+                        Ok(_) if seq == 0
+                            && let Ok(saved) = serde_json::from_slice::<ReplayHeader<ReplayPrefix>>(&line) =>
+                        {
+                            seq = saved.replay_prefix.compacted_through;
+                            prefix = saved.replay_prefix;
+                        }
                         Ok(_) => match serde_json::from_slice::<Envelope>(&line) {
                             Ok(envelope) => {
-                                lines += 1;
                                 seq = seq.max(envelope.seq);
-                                if history.len() == HISTORY_LIMIT {
-                                    history.pop_front();
+                                if history.len() == HISTORY_LIMIT
+                                    && let Some(old) = history.pop_front()
+                                {
+                                    prefix.record(&old);
+                                    prefix.compacted_through = old.seq;
+                                    compact_needed = true;
                                 }
                                 history.push_back(envelope);
                             }
@@ -603,21 +662,23 @@ impl Hub {
             Err(error) => crate::server_diag!("event log read failed: {error}"),
         }
         // Keep the file bounded: drop what no longer fits the replayed history.
-        if lines > history.len() {
-            if let Err(error) = compact(path, &history) {
+        if compact_needed {
+            prefix.mail_events.retain(|envelope| {
+                matches!(&envelope.event, Event::Mail { id, .. } if !prefix.read.contains(id))
+            });
+            if let Err(error) = compact(path, &prefix, &history) {
                 crate::server_diag!("event log compaction failed: {error}");
             }
         }
         let closers = interrupted(&history);
-        let (mail, read) = mail_state(&history);
-        let mut tasks = Vec::new();
-        let mut stats = Statistics::default();
+        let mut replay_mail = std::mem::take(&mut prefix.mail_events);
         for envelope in &history {
-            stats.record(envelope);
-            if let Event::Task { task } = &envelope.event {
-                store_task(&mut tasks, task);
-            }
+            prefix.record(envelope);
         }
+        replay_mail.retain(|envelope| {
+            matches!(&envelope.event, Event::Mail { id, .. } if !prefix.read.contains(id))
+        });
+        let ReplayPrefix { mail, read, tasks, stats, .. } = prefix;
         let (tx, _) = broadcast::channel(1024);
         let (live_tx, _) = broadcast::channel(4096);
         let hub = Self {
@@ -632,6 +693,7 @@ impl Hub {
                     mail_thread_limit: MAX_THREAD_MAILS,
                     mail_enabled: false,
                     tasks,
+                    replay_mail,
                     stats,
                     resolution_origins: HashMap::new(),
                     board: None,
@@ -739,10 +801,18 @@ impl Hub {
             store_task(&mut data.tasks, task);
             save_board(&*data);
         }
-        if data.history.len() == HISTORY_LIMIT {
-            if let Some(old) = data.history.pop_front() {
-                data.resolution_origins.remove(&old.seq);
+        if data.history.len() == HISTORY_LIMIT
+            && let Some(old) = data.history.pop_front()
+        {
+            data.resolution_origins.remove(&old.seq);
+            if matches!(&old.event, Event::Mail { id, .. } if !data.read.contains(id)) {
+                data.replay_mail.push(old);
             }
+        }
+        if let Event::MailRead { ids, .. } = &envelope.event {
+            data.replay_mail.retain(|old| {
+                matches!(&old.event, Event::Mail { id, .. } if !ids.contains(id))
+            });
         }
         data.history.push_back(envelope.clone());
         if let Some(log) = &self.inner.log {
@@ -820,7 +890,18 @@ impl Hub {
         by: AgentId,
         new: NewTask,
     ) -> std::result::Result<TaskSnapshot, TaskError> {
+        self.create_task_named(by, new, None)
+    }
+    pub(crate) fn create_task_named(
+        &self,
+        by: AgentId,
+        new: NewTask,
+        task_id: Option<&str>,
+    ) -> std::result::Result<TaskSnapshot, TaskError> {
         let mut data = self.inner.data.lock().unwrap();
+        if let Some(task) = task_id.and_then(|id| data.tasks.iter().find(|task| task.id == id)) {
+            return Ok(task.clone());
+        }
         let status = new.status.unwrap_or(if new.assignee.is_some() {
             TaskStatus::Todo
         } else {
@@ -836,10 +917,13 @@ impl Hub {
         {
             return Err(TaskError::Limit);
         }
-        let id = loop {
-            let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
-            if !data.tasks.iter().any(|t| t.id == id) {
-                break id;
+        let id = match task_id {
+            Some(id) => id.to_owned(),
+            None => loop {
+                let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
+                if !data.tasks.iter().any(|t| t.id == id) {
+                    break id;
+                }
             }
         };
         let now = now_ms();
@@ -862,6 +946,9 @@ impl Hub {
             task.progress = 100;
         }
         validate_task(&task)?;
+        if task_id.is_some() {
+            persist_task(&data, &task)?;
+        }
         self.publish_locked(
             &mut data,
             by,
@@ -881,6 +968,14 @@ impl Hub {
         work: WorkInfo,
     ) -> std::result::Result<TaskSnapshot, TaskError> {
         let mut data = self.inner.data.lock().unwrap();
+        let from_telegram = work.source.starts_with("telegram:");
+        if from_telegram
+            && let Some(task) = data.tasks.iter().find(|task| {
+                task.work.as_ref().is_some_and(|existing| existing.source == work.source)
+            })
+        {
+            return Ok(task.clone());
+        }
         if data
             .tasks
             .iter()
@@ -912,6 +1007,9 @@ impl Hub {
             work: Some(work),
         };
         validate_task(&task)?;
+        if from_telegram {
+            persist_task(&data, &task)?;
+        }
         self.publish_locked(
             &mut data,
             by,
@@ -1280,7 +1378,13 @@ impl Hub {
     pub fn subscribe_live(&self) -> (Vec<Envelope>, broadcast::Receiver<Envelope>) {
         let data = self.inner.data.lock().unwrap();
         let rx = self.inner.live_tx.subscribe();
-        (data.history.iter().cloned().collect(), rx)
+        let snapshot = data
+            .replay_mail
+            .iter()
+            .chain(data.history.iter())
+            .cloned()
+            .collect();
+        (snapshot, rx)
     }
 }
 
@@ -2293,11 +2397,52 @@ mod tests {
             assert_eq!(hub.subscribe().0.last().unwrap().seq, 5003);
         }
         let lines = std::fs::read_to_string(&path).unwrap();
-        // 5002 + 2 invalid lines were compacted to 5000 at start, plus one new event.
-        assert_eq!(lines.lines().count(), HISTORY_LIMIT + 1);
+        // The compacted prefix, the retained tail, and one new event.
+        assert_eq!(lines.lines().count(), HISTORY_LIMIT + 2);
         let last: Envelope = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
         assert_eq!(last.seq, 5003);
         assert!(matches!(last.event, Event::Done { ref reason } if reason == "new"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compacted_history_preserves_mail_and_statistics_over_repeated_restarts() {
+        let path = std::env::temp_dir().join(format!("agentsflow-replay-{}.jsonl", Uuid::new_v4()));
+        let claude = AgentId::from("claude");
+        let codex = AgentId::from("codex");
+        {
+            let hub = Hub::with_log(&path);
+            for subject in ["already read", "keep unread"] {
+                hub.send_mail(claude.clone(), codex.clone(), subject.into(), "body".into(), None)
+                    .unwrap();
+                if subject == "already read" {
+                    assert_eq!(hub.take_inbox(codex.clone()).len(), 1);
+                }
+            }
+            hub.publish(claude.clone(), "test", Event::Usage {
+                input_tokens: 123,
+                output_tokens: 456,
+                cost_usd: Some(0.5),
+            });
+            for _ in 0..HISTORY_LIMIT + 1 {
+                hub.publish(claude.clone(), "test", Event::Done { reason: "ok".into() });
+            }
+        }
+        for _ in 0..2 {
+            let hub = Hub::with_log(&path);
+            assert_eq!(hub.subscribe().0.len(), HISTORY_LIMIT);
+            assert_eq!(hub.unread(codex.clone())[0].subject, "keep unread");
+            assert_eq!(hub.unread_count(codex.clone()), 1);
+            assert!(matches!(
+                &hub.subscribe_live().0[0].event,
+                Event::Mail { subject, .. } if subject == "keep unread"
+            ));
+            let data = hub.inner.data.lock().unwrap();
+            assert_eq!(data.stats.totals.mails_total, 2);
+            let stats = &data.stats.agents[&claude];
+            assert_eq!(stats.turns, HISTORY_LIMIT as u64 + 1);
+            assert_eq!((stats.input_tokens, stats.output_tokens, stats.cost_usd), (123, 456, 0.5));
+        }
         std::fs::remove_file(path).unwrap();
     }
 

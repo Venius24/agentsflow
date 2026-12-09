@@ -120,6 +120,14 @@ const ENGLISH: &[(&str, &str)] = &[
         "Сообщение длиннее 8000 символов",
         "Message exceeds 8000 characters",
     ),
+    (
+        "Сообщение обрезано до 16 КиБ.",
+        "Message truncated to 16 KiB.",
+    ),
+    (
+        "Очередь команд заполнена. Повторите позже.",
+        "The command queue is full. Try again later.",
+    ),
     ("🧭 Принял, разбираю…", "🧭 Got it, working on it…"),
     (
         "Укажите имя агента и текст задания",
