@@ -212,7 +212,17 @@ impl Journal {
         }
         let mut state = self.state.borrow_mut();
         state.active_ms = self.active_ms();
-        if let Err(error) = save(&self.dir, &state) {
+        // A write can fail for a moment (an antivirus holding the file on
+        // Windows): retry a few times before latching the failure.
+        let mut written = save(&self.dir, &state);
+        for _ in 0..3 {
+            if written.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            written = save(&self.dir, &state);
+        }
+        if let Err(error) = written {
             let message = format!("Журнал запуска {} не записан: {error}", state.task);
             crate::server_diag!("{message}");
             *self.failure.borrow_mut() = Some(message.clone());
