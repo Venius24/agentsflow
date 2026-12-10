@@ -141,29 +141,39 @@ fn limit_update_text(text: &str) -> &str {
     &text[..end]
 }
 
-#[derive(Default)]
-struct UpdateIds {
+/// A bounded list of ids kept on disk: the updates taken from Telegram, and
+/// the gateway's notices already delivered to the owner.
+struct SavedIds<T = i64> {
     path: Option<std::path::PathBuf>,
-    ids: VecDeque<i64>,
+    ids: VecDeque<T>,
 }
 
-impl UpdateIds {
+impl<T> Default for SavedIds<T> {
+    fn default() -> Self {
+        Self {
+            path: None,
+            ids: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone + PartialEq + serde::Serialize + serde::de::DeserializeOwned> SavedIds<T> {
     fn open(path: Option<std::path::PathBuf>) -> Self {
         let mut ids = Self { path, ..Self::default() };
         if let Some(path) = &ids.path {
             match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
                     Ok(saved) => ids.ids = saved,
-                    Err(error) => crate::server_diag!("telegram: журнал принятых обновлений повреждён: {error}"),
+                    Err(error) => crate::server_diag!("telegram: список {} повреждён: {error}", path.display()),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => crate::server_diag!("telegram: журнал принятых обновлений не прочитан: {error}"),
+                Err(error) => crate::server_diag!("telegram: список {} не прочитан: {error}", path.display()),
             }
         }
         ids
     }
 
-    fn save(&mut self, id: i64) -> std::io::Result<()> {
+    fn save(&mut self, id: T) -> std::io::Result<()> {
         use std::io::Write;
 
         if !self.ids.contains(&id) {
@@ -403,6 +413,8 @@ struct Outgoing {
     key: Option<u64>,
     critical: bool,
     buttons: Option<Value>,
+    /// Id of the gateway's notice this message delivers.
+    notice: Option<String>,
 }
 struct Pending {
     agent: AgentId,
@@ -469,7 +481,9 @@ struct Bridge {
     inbox: HashMap<i64, files::Inbox>,
     fetched_tx: mpsc::UnboundedSender<files::Fetched>,
     fetched_rx: Option<mpsc::UnboundedReceiver<files::Fetched>>,
-    update_ids: UpdateIds,
+    update_ids: SavedIds,
+    /// Notices of the gateway already delivered: a restart does not repeat them.
+    sent_notices: SavedIds<String>,
     update_key: Option<String>,
     retry_update: bool,
 }
@@ -543,7 +557,8 @@ impl Bridge {
             inbox: HashMap::new(),
             fetched_tx,
             fetched_rx: Some(fetched_rx),
-            update_ids: UpdateIds::default(),
+            update_ids: SavedIds::default(),
+            sent_notices: SavedIds::default(),
             update_key: None,
             retry_update: false,
         }
@@ -614,9 +629,9 @@ impl Bridge {
     fn queue_html(&mut self, chat: i64, text: String, key: Option<u64>) {
         self.queue_item(chat, text, key, key.is_some());
     }
-    fn queue_item(&mut self, chat: i64, text: String, key: Option<u64>, critical: bool) {
+    fn queue_item(&mut self, chat: i64, text: String, key: Option<u64>, critical: bool) -> bool {
         if !self.config.users.contains(&chat) {
-            return;
+            return false;
         }
         let queue = self.queues.entry(chat).or_default();
         if queue.len() >= 20 {
@@ -625,7 +640,7 @@ impl Bridge {
                 *self.dropped.entry(chat).or_default() += 1;
             } else if !critical {
                 *self.dropped.entry(chat).or_default() += 1;
-                return;
+                return false;
             }
         }
         queue.push_back(Outgoing {
@@ -633,7 +648,9 @@ impl Bridge {
             key,
             critical,
             buttons: None,
+            notice: None,
         });
+        true
     }
     #[cfg(test)]
     fn broadcast(&mut self, text: &str, key: Option<u64>) {
@@ -654,11 +671,15 @@ impl Bridge {
     }
 
     fn send_buttons(&mut self, chat: i64, text: &str, buttons: Value) {
-        if !self.muted.contains(&chat) {
-            self.queue_html(chat, text.to_owned(), None);
+        if !self.muted.contains(&chat) && self.queue_item(chat, text.to_owned(), None, false) {
             if let Some(item) = self.queues.get_mut(&chat).and_then(VecDeque::back_mut) {
                 item.buttons = Some(buttons);
             }
+        }
+    }
+    fn notice_sent(&mut self, id: String) {
+        if let Err(error) = self.sent_notices.save(id) {
+            crate::server_diag!("telegram: отправленное уведомление не записано: {error}");
         }
     }
     fn handle_event(&mut self, envelope: Envelope) -> Vec<(i64, i64, String)> {
@@ -817,8 +838,18 @@ impl Bridge {
                 subject,
                 body,
                 thread,
-                ..
+                id,
             } if to == AgentId::orchestrator() => {
+                let notice = (from.as_str() == crate::runs::NOTICE_FROM).then_some(id);
+                if let Some(id) = &notice {
+                    if self.sent_notices.ids.contains(id) {
+                        return edits;
+                    }
+                    // Muted everywhere: the owner chose not to get it.
+                    if self.config.users.iter().all(|chat| self.muted.contains(chat)) {
+                        self.notice_sent(id.clone());
+                    }
+                }
                 let limit = from.as_str() == crate::runs::NOTICE_FROM && subject.contains("лимит");
                 // The orchestrator talks to the owner: its words are the
                 // message itself, not a preview of a letter to open.
@@ -868,6 +899,14 @@ impl Bridge {
                         }
                     } else {
                         self.send_buttons(chat, &message, json!({ "inline_keyboard": rows }));
+                        // A notice always has a button, so it comes this way.
+                        if !self.muted.contains(&chat) {
+                            if let Some(item) =
+                                self.queues.get_mut(&chat).and_then(VecDeque::back_mut)
+                            {
+                                item.notice.clone_from(&notice);
+                            }
+                        }
                     }
                 }
             }
@@ -1229,6 +1268,9 @@ impl Bridge {
                     self.last_sent.insert(chat, now);
                     self.failures.remove(&chat);
                     self.retry_at.remove(&chat);
+                    if let Some(id) = item.notice {
+                        self.notice_sent(id);
+                    }
                     if let (Some(key), Some(message)) = (
                         item.key,
                         value.pointer("/result/message_id").and_then(Value::as_i64),
@@ -2729,8 +2771,11 @@ pub async fn run(
         .next()
         .and_then(|id| id.parse::<u64>().ok())
         .unwrap_or_default();
-    bridge.update_ids = UpdateIds::open(Some(
+    bridge.update_ids = SavedIds::open(Some(
         state_dir.join(format!("telegram-updates-{bot}.json")),
+    ));
+    bridge.sent_notices = SavedIds::open(Some(
+        state_dir.join(format!("telegram-notices-{bot}.json")),
     ));
     if let Some(name) = bridge
         .control
@@ -2823,7 +2868,7 @@ mod tests {
             let hub = Hub::new();
             hub.set_board_file(&board).unwrap();
             let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
-            bridge.update_ids = UpdateIds::open(Some(path.clone()));
+            bridge.update_ids = SavedIds::open(Some(path.clone()));
             bridge.consume_update(&update).await.unwrap();
             bridge.consume_update(&update).await.unwrap();
             assert_eq!(hub.tasks(false).len(), 1);
@@ -2833,7 +2878,7 @@ mod tests {
             hub.set_board_file(&board).unwrap();
             let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
             if ack_was_saved {
-                bridge.update_ids = UpdateIds::open(Some(path.clone()));
+                bridge.update_ids = SavedIds::open(Some(path.clone()));
                 assert!(bridge.update_ids.ids.contains(&42));
             }
             bridge.consume_update(&update).await.unwrap();
@@ -3822,6 +3867,50 @@ mod tests {
             }),
         );
         assert!(send(&mut bridge, task(drafted)).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delivered_notice_is_not_repeated_after_a_restart() {
+        let app = axum::Router::new()
+            .fallback(|| async { axum::Json(json!({"ok":true,"result":{"message_id":1}})) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = Config::parse("secret".into(), "11", format!("http://{address}")).unwrap();
+        let dir = std::env::temp_dir().join(format!("notices-{}", uuid::Uuid::new_v4().simple()));
+        let hub = Hub::new();
+        hub.send_mail(
+            AgentId::from(crate::runs::NOTICE_FROM),
+            AgentId::orchestrator(),
+            "Ждут вас".into(),
+            "b".into(),
+            None,
+        )
+        .unwrap();
+        // One start of the bridge: what it queues from the history it finds.
+        let start = || {
+            let mut bridge = Bridge::with_hub(
+                config.clone(),
+                Agents::new(),
+                Team::preset("pair").unwrap(),
+                hub.clone(),
+            );
+            bridge.sent_notices = SavedIds::open(Some(dir.join("notices.json")));
+            for event in hub.subscribe().0 {
+                if replays_at_start(&event.event) {
+                    bridge.handle_event(event);
+                }
+            }
+            bridge
+        };
+        let queued = |bridge: &Bridge| bridge.queues.get(&11).map_or(0, VecDeque::len);
+        assert_eq!(queued(&start()), 1);
+        let mut bridge = start();
+        assert_eq!(queued(&bridge), 1, "never delivered, so still owed");
+        bridge.flush().await;
+        assert_eq!(queued(&start()), 0);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
