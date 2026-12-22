@@ -451,9 +451,7 @@ impl Bridge {
         let Some(attachment) = attachment_of(message) else {
             return false;
         };
-        let raw_caption = message
-            .get("caption")
-            .and_then(Value::as_str);
+        let raw_caption = message.get("caption").and_then(Value::as_str);
         if raw_caption.is_some_and(|caption| caption.len() > super::UPDATE_TEXT_LIMIT) {
             self.queue(chat, tr(lang, "Сообщение обрезано до 16 КиБ."), None);
         }

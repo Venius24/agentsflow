@@ -681,8 +681,16 @@ impl Bridge {
                     .is_some_and(|runs| runs.stop(id));
                 Ok(if stopped {
                     tr(self.language(chat), "Останавливаю")
-                } else if self.control.as_ref().and_then(|c| c.runs.as_ref()).is_some_and(|runs| runs.command_queue_full()) {
-                    tr(self.language(chat), "Очередь команд заполнена. Повторите позже.")
+                } else if self
+                    .control
+                    .as_ref()
+                    .and_then(|c| c.runs.as_ref())
+                    .is_some_and(|runs| runs.command_queue_full())
+                {
+                    tr(
+                        self.language(chat),
+                        "Очередь команд заполнена. Повторите позже.",
+                    )
                 } else {
                     tr(self.language(chat), "Задача уже не выполняется")
                 })
@@ -705,9 +713,10 @@ impl Bridge {
                     ("ss", true) => tr(self.language(chat), "Останавливаю"),
                     ("cp", true) => tr(self.language(chat), "Публикую комментарий"),
                     ("cd", true) => tr(self.language(chat), "Комментарий не нужен"),
-                    (_, false) if runs.is_some_and(|runs| runs.command_queue_full()) => {
-                        tr(self.language(chat), "Очередь команд заполнена. Повторите позже.")
-                    }
+                    (_, false) if runs.is_some_and(|runs| runs.command_queue_full()) => tr(
+                        self.language(chat),
+                        "Очередь команд заполнена. Повторите позже.",
+                    ),
                     _ => tr(self.language(chat), "Запуск уже не идёт"),
                 })
             }

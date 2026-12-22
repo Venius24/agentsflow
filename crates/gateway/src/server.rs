@@ -1182,7 +1182,9 @@ async fn run_session(
             if options.telegram.is_some() {
                 let state_dir = options.cwd.join(".agentsflow");
                 std::fs::create_dir_all(&state_dir)?;
-                runtime.hub.set_board_file(&state_dir.join("telegram-board.json"))?;
+                runtime
+                    .hub
+                    .set_board_file(&state_dir.join("telegram-board.json"))?;
             }
             None
         }

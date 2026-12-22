@@ -112,7 +112,8 @@ impl Orchestrator {
             .filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_none())
             .take(32)
-            .count() >= 32
+            .count()
+            >= 32
         {
             return Err("Очередь оркестратора заполнена. Повторите позже.".into());
         }
@@ -164,16 +165,17 @@ impl Engine {
                 for entry in entries.flatten() {
                     let key = entry.file_name().to_string_lossy().into_owned();
                     if !key.strip_prefix("tg-").is_some_and(|id| {
-                        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+                        !id.is_empty()
+                            && id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
                     }) {
                         continue;
                     }
-                    match std::fs::read(entry.path())
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<(String, Vec<String>)>(&bytes).ok())
-                    {
+                    match std::fs::read(entry.path()).ok().and_then(|bytes| {
+                        serde_json::from_slice::<(String, Vec<String>)>(&bytes).ok()
+                    }) {
                         Some((text, files)) => {
-                            self.handle(Trigger::Owner(text, files, Some(key)), &mut events).await;
+                            self.handle(Trigger::Owner(text, files, Some(key)), &mut events)
+                                .await;
                         }
                         None => crate::server_diag!("telegram: входящее задание {key} не читается"),
                     }
@@ -200,7 +202,9 @@ impl Engine {
                     Err(RecvError::Closed) => break,
                 },
             }
-            while self.queue.len() < 32 && let Ok(trigger) = rx.try_recv() {
+            while self.queue.len() < 32
+                && let Ok(trigger) = rx.try_recv()
+            {
                 self.queue.push_back(trigger);
             }
         }
@@ -304,7 +308,9 @@ impl Engine {
                     let _ = std::fs::remove_file(path.with_extension("plan"));
                 }
                 Err(error) => {
-                    crate::server_diag!("telegram: не удалено обработанное входящее задание: {error}");
+                    crate::server_diag!(
+                        "telegram: не удалено обработанное входящее задание: {error}"
+                    );
                 }
             }
         }
@@ -1338,8 +1344,12 @@ mod tests {
             {"type":"create_task","title":"Вторая","text":"y","department":"general","questions":["?"]}
         ]}"#;
         with_orchestrator(reply, async |orchestrator, runs, hub, _| {
-            orchestrator.telegram("сделай два дела", vec![], "tg-12-42").unwrap();
-            orchestrator.telegram("сделай два дела", vec![], "tg-12-42").unwrap();
+            orchestrator
+                .telegram("сделай два дела", vec![], "tg-12-42")
+                .unwrap();
+            orchestrator
+                .telegram("сделай два дела", vec![], "tg-12-42")
+                .unwrap();
             wait_mail(&hub, "Разобрал сообщение").await;
             assert_eq!(hub.tasks(false).len(), 2);
             // Simulate a crash after the plan was applied but before its receipt was removed.

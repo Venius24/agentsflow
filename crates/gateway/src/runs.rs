@@ -734,7 +734,9 @@ impl Runs {
 
     /// The owner agreed to the closing comment waiting on `task`.
     pub fn publish_comment(&self, task: &str) -> bool {
-        self.tx.try_send(Cmd::PublishComment(task.to_owned())).is_ok()
+        self.tx
+            .try_send(Cmd::PublishComment(task.to_owned()))
+            .is_ok()
     }
 
     /// The owner declined it.

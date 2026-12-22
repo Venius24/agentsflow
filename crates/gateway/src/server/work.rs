@@ -152,11 +152,7 @@ pub(super) async fn stop_task(
         } else {
             "задача не выполняется"
         };
-        (
-            StatusCode::CONFLICT,
-            Json(json!({"error":error})),
-        )
-            .into_response()
+        (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response()
     }
 }
 
@@ -191,11 +187,7 @@ pub(super) async fn supervise_task(
         } else {
             "запуск уже не идёт"
         };
-        (
-            StatusCode::CONFLICT,
-            Json(json!({"error":error})),
-        )
-            .into_response()
+        (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response()
     } else {
         task_failure(TaskError::NotFound)
     }

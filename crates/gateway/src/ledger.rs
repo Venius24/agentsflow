@@ -385,8 +385,12 @@ mod tests {
         assert_eq!(reopened.month_tokens("2026-11")["pr"], tokens);
         assert_eq!(ledger.month_tokens("2026-11")["pr"], tokens);
 
-        let mut raw = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        raw.write_all(b"invalid json\n{\"month\":\"2026-11\",\"department\":\"pr\",\"usd\":2.0").unwrap();
+        let mut raw = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        raw.write_all(b"invalid json\n{\"month\":\"2026-11\",\"department\":\"pr\",\"usd\":2.0")
+            .unwrap();
         drop(raw);
         let repaired = Ledger::open(&path);
         assert_eq!(repaired.unreadable(), 1);

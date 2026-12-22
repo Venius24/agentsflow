@@ -566,12 +566,21 @@ fn interrupted(history: &VecDeque<Envelope>) -> Vec<(AgentId, String, Event)> {
     closers
 }
 
-fn compact(path: &Path, prefix: &ReplayPrefix, history: &VecDeque<Envelope>) -> std::io::Result<()> {
+fn compact(
+    path: &Path,
+    prefix: &ReplayPrefix,
+    history: &VecDeque<Envelope>,
+) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
     let mut file = File::create(&tmp)?;
-    serde_json::to_writer(&mut file, &ReplayHeader { replay_prefix: prefix })?;
+    serde_json::to_writer(
+        &mut file,
+        &ReplayHeader {
+            replay_prefix: prefix,
+        },
+    )?;
     file.write_all(b"\n")?;
     for envelope in history {
         serde_json::to_writer(&mut file, envelope)?;
@@ -624,8 +633,10 @@ impl Hub {
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
-                        Ok(_) if seq == 0
-                            && let Ok(saved) = serde_json::from_slice::<ReplayHeader<ReplayPrefix>>(&line) =>
+                        Ok(_)
+                            if seq == 0
+                                && let Ok(saved) =
+                                    serde_json::from_slice::<ReplayHeader<ReplayPrefix>>(&line) =>
                         {
                             seq = saved.replay_prefix.compacted_through;
                             prefix = saved.replay_prefix;
@@ -678,7 +689,13 @@ impl Hub {
         replay_mail.retain(|envelope| {
             matches!(&envelope.event, Event::Mail { id, .. } if !prefix.read.contains(id))
         });
-        let ReplayPrefix { mail, read, tasks, stats, .. } = prefix;
+        let ReplayPrefix {
+            mail,
+            read,
+            tasks,
+            stats,
+            ..
+        } = prefix;
         let (tx, _) = broadcast::channel(1024);
         let (live_tx, _) = broadcast::channel(4096);
         let hub = Self {
@@ -810,9 +827,8 @@ impl Hub {
             }
         }
         if let Event::MailRead { ids, .. } = &envelope.event {
-            data.replay_mail.retain(|old| {
-                matches!(&old.event, Event::Mail { id, .. } if !ids.contains(id))
-            });
+            data.replay_mail
+                .retain(|old| matches!(&old.event, Event::Mail { id, .. } if !ids.contains(id)));
         }
         data.history.push_back(envelope.clone());
         if let Some(log) = &self.inner.log {
@@ -924,7 +940,7 @@ impl Hub {
                 if !data.tasks.iter().any(|t| t.id == id) {
                     break id;
                 }
-            }
+            },
         };
         let now = now_ms();
         let task = TaskSnapshot {
@@ -971,7 +987,9 @@ impl Hub {
         let from_telegram = work.source.starts_with("telegram:");
         if from_telegram
             && let Some(task) = data.tasks.iter().find(|task| {
-                task.work.as_ref().is_some_and(|existing| existing.source == work.source)
+                task.work
+                    .as_ref()
+                    .is_some_and(|existing| existing.source == work.source)
             })
         {
             return Ok(task.clone());
@@ -2413,19 +2431,35 @@ mod tests {
         {
             let hub = Hub::with_log(&path);
             for subject in ["already read", "keep unread"] {
-                hub.send_mail(claude.clone(), codex.clone(), subject.into(), "body".into(), None)
-                    .unwrap();
+                hub.send_mail(
+                    claude.clone(),
+                    codex.clone(),
+                    subject.into(),
+                    "body".into(),
+                    None,
+                )
+                .unwrap();
                 if subject == "already read" {
                     assert_eq!(hub.take_inbox(codex.clone()).len(), 1);
                 }
             }
-            hub.publish(claude.clone(), "test", Event::Usage {
-                input_tokens: 123,
-                output_tokens: 456,
-                cost_usd: Some(0.5),
-            });
+            hub.publish(
+                claude.clone(),
+                "test",
+                Event::Usage {
+                    input_tokens: 123,
+                    output_tokens: 456,
+                    cost_usd: Some(0.5),
+                },
+            );
             for _ in 0..HISTORY_LIMIT + 1 {
-                hub.publish(claude.clone(), "test", Event::Done { reason: "ok".into() });
+                hub.publish(
+                    claude.clone(),
+                    "test",
+                    Event::Done {
+                        reason: "ok".into(),
+                    },
+                );
             }
         }
         for _ in 0..2 {
@@ -2441,7 +2475,10 @@ mod tests {
             assert_eq!(data.stats.totals.mails_total, 2);
             let stats = &data.stats.agents[&claude];
             assert_eq!(stats.turns, HISTORY_LIMIT as u64 + 1);
-            assert_eq!((stats.input_tokens, stats.output_tokens, stats.cost_usd), (123, 456, 0.5));
+            assert_eq!(
+                (stats.input_tokens, stats.output_tokens, stats.cost_usd),
+                (123, 456, 0.5)
+            );
         }
         std::fs::remove_file(path).unwrap();
     }

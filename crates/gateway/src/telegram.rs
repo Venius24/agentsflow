@@ -159,15 +159,23 @@ impl<T> Default for SavedIds<T> {
 
 impl<T: Clone + PartialEq + serde::Serialize + serde::de::DeserializeOwned> SavedIds<T> {
     fn open(path: Option<std::path::PathBuf>) -> Self {
-        let mut ids = Self { path, ..Self::default() };
+        let mut ids = Self {
+            path,
+            ..Self::default()
+        };
         if let Some(path) = &ids.path {
             match std::fs::read(path) {
                 Ok(bytes) => match serde_json::from_slice(&bytes) {
                     Ok(saved) => ids.ids = saved,
-                    Err(error) => crate::server_diag!("telegram: список {} повреждён: {error}", path.display()),
+                    Err(error) => crate::server_diag!(
+                        "telegram: список {} повреждён: {error}",
+                        path.display()
+                    ),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => crate::server_diag!("telegram: список {} не прочитан: {error}", path.display()),
+                Err(error) => {
+                    crate::server_diag!("telegram: список {} не прочитан: {error}", path.display())
+                }
             }
         }
         ids
@@ -846,7 +854,12 @@ impl Bridge {
                         return edits;
                     }
                     // Muted everywhere: the owner chose not to get it.
-                    if self.config.users.iter().all(|chat| self.muted.contains(chat)) {
+                    if self
+                        .config
+                        .users
+                        .iter()
+                        .all(|chat| self.muted.contains(chat))
+                    {
                         self.notice_sent(id.clone());
                     }
                 }
@@ -2708,9 +2721,14 @@ async fn poll(config: Config, tx: mpsc::Sender<IncomingUpdate>, mut stop: watch:
                         }
                         offset = id.saturating_add(1);
                     }
-                    if updates.is_empty() || updates.iter().all(|update| {
-                        update.get("update_id").and_then(Value::as_i64).is_none_or(|id| id < offset)
-                    }) {
+                    if updates.is_empty()
+                        || updates.iter().all(|update| {
+                            update
+                                .get("update_id")
+                                .and_then(Value::as_i64)
+                                .is_none_or(|id| id < offset)
+                        })
+                    {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -2771,12 +2789,10 @@ pub async fn run(
         .next()
         .and_then(|id| id.parse::<u64>().ok())
         .unwrap_or_default();
-    bridge.update_ids = SavedIds::open(Some(
-        state_dir.join(format!("telegram-updates-{bot}.json")),
-    ));
-    bridge.sent_notices = SavedIds::open(Some(
-        state_dir.join(format!("telegram-notices-{bot}.json")),
-    ));
+    bridge.update_ids =
+        SavedIds::open(Some(state_dir.join(format!("telegram-updates-{bot}.json"))));
+    bridge.sent_notices =
+        SavedIds::open(Some(state_dir.join(format!("telegram-notices-{bot}.json"))));
     if let Some(name) = bridge
         .control
         .as_ref()
@@ -2858,7 +2874,8 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_update_does_not_create_another_task_after_restart() {
-        let directory = std::env::temp_dir().join(format!("agentsflow-updates-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("agentsflow-updates-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("updates.json");
         let board = directory.join("board.json");
@@ -2867,7 +2884,12 @@ mod tests {
         {
             let hub = Hub::new();
             hub.set_board_file(&board).unwrap();
-            let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
+            let mut bridge = Bridge::with_hub(
+                config.clone(),
+                Agents::new(),
+                Team::preset("pair").unwrap(),
+                hub.clone(),
+            );
             bridge.update_ids = SavedIds::open(Some(path.clone()));
             bridge.consume_update(&update).await.unwrap();
             bridge.consume_update(&update).await.unwrap();
@@ -2876,7 +2898,12 @@ mod tests {
         for ack_was_saved in [true, false] {
             let hub = Hub::new();
             hub.set_board_file(&board).unwrap();
-            let mut bridge = Bridge::with_hub(config.clone(), Agents::new(), Team::preset("pair").unwrap(), hub.clone());
+            let mut bridge = Bridge::with_hub(
+                config.clone(),
+                Agents::new(),
+                Team::preset("pair").unwrap(),
+                hub.clone(),
+            );
             if ack_was_saved {
                 bridge.update_ids = SavedIds::open(Some(path.clone()));
                 assert!(bridge.update_ids.ids.contains(&42));
@@ -3642,12 +3669,14 @@ mod tests {
         }).await;
     }
 
+    type PollLog = (Arc<std::sync::atomic::AtomicUsize>, Arc<Mutex<Vec<i64>>>);
+
     #[tokio::test]
     async fn poll_retries_get_me_and_receives_updates() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let attempts = Arc::new(AtomicUsize::new(0));
         let offsets = Arc::new(Mutex::new(Vec::new()));
-        let app = Router::new().route("/{path}/{method}", post(|Path((path, method)): Path<(String, String)>, State((attempts, offsets)): State<(Arc<AtomicUsize>, Arc<Mutex<Vec<i64>>>)>, body: axum::body::Bytes| async move {
+        let app = Router::new().route("/{path}/{method}", post(|Path((path, method)): Path<(String, String)>, State((attempts, offsets)): State<PollLog>, body: axum::body::Bytes| async move {
             assert_eq!(path, "bottest-secret");
             if method == "getMe" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error_code":500,"description":"failed"})))
