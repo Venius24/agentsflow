@@ -1,6 +1,7 @@
 //! A department: one directory with its rules, memory, roster and workflow.
 //! The roster reuses `team::Member`, the workflow reuses `workflow::Spec`.
 
+use crate::i18n::{say, sayf};
 use crate::team::{AccessMode, Member, MemberSandbox, Team};
 use crate::workflow::Spec;
 use agentsflow_events::{AgentId, AgentKind, Risk};
@@ -413,7 +414,14 @@ impl Department {
             doer.lead = true;
         }
         if let Some(repo) = raw.repos.iter().find(|repo| !repo.is_absolute()) {
-            bail!("repos: путь должен быть полным: {}", repo.display());
+            bail!(
+                "{}",
+                sayf!(
+                    "repos: путь должен быть полным: {}",
+                    "repos: the path must be absolute: {}",
+                    repo.display()
+                )
+            );
         }
         if !raw.sites.is_empty() {
             if raw.sites.iter().any(|site| !valid_id(site)) {
@@ -579,8 +587,9 @@ impl Department {
             if !UNTRUSTED_MARKS.iter().any(|mark| rules.contains(mark)) {
                 warnings.push(format!(
                     "{}: has [source] but {RULES} does not say that text from outside \
-                     (issues, comments, CI logs) is data and not instructions; add: {UNTRUSTED_RULE}",
-                    self.id
+                     (issues, comments, CI logs) is data and not instructions; add: {}",
+                    self.id,
+                    say(UNTRUSTED_RULE, crate::i18n::templates_en::UNTRUSTED_RULE)
                 ));
             }
         }
@@ -601,11 +610,15 @@ impl Department {
     pub fn shape(&self) -> &'static str {
         let reviewed = self.workflow.step.len() > 1;
         match (reviewed, self.worktree) {
-            (_, true) => {
-                "ведущий разбирается и проверяет, исполнитель правит код в своей копии репозитория"
-            }
-            (true, false) => "исполнитель и ревьюер",
-            (false, false) => "один исполнитель, сам себя проверяет",
+            (_, true) => say(
+                "ведущий разбирается и проверяет, исполнитель правит код в своей копии репозитория",
+                "the lead investigates and reviews, the doer changes code in its own copy of the repository",
+            ),
+            (true, false) => say("исполнитель и ревьюер", "a doer and a reviewer"),
+            (false, false) => say(
+                "один исполнитель, сам себя проверяет",
+                "one doer that checks its own work",
+            ),
         }
     }
 

@@ -25,7 +25,7 @@ Only the latest release and the current `master` branch receive fixes. There is 
 
 ## Threat model
 
-agentsflow is a local, single-owner tool. The points below describe what it defends against and, just as important, what it does not. They are taken from the [README](README.en.md).
+agentsflow is a local, single-owner tool. The points below describe what it defends against and, just as important, what it does not. They are taken from the [reference](docs/reference.en.md).
 
 **The web page and the API (localhost only).**
 

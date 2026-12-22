@@ -1,490 +1,95 @@
 # agentsflow
 
-**Русский** · [English](README.en.md)
+**English** · [Русский](README.ru.md)
 
-Веб-страница доступна на русском и английском языках.
+Text a task to a Telegram bot. A team of Claude Code and Codex agents on your own computer does it, reviews it, and brings you the result to accept.
 
-Лёгкий шлюз для команды агентов Claude Code и Codex: каждый участник запускается отдельным CLI-процессом, а события приводятся к одному формату. Оркестратор управляет сценариями (workflow) и почтой между участниками.
+![One message becomes two tasks: a bug fix goes through a doer and a reviewer, then an announcement waits for the owner](docs/media/demo.gif)
 
-```
- участники CLI ── адаптеры ──► Hub (seq, история) ── SSE ──► web: колонки участников и оркестратора
-                                   ▲                  ◄── POST /api/prompt, /api/permission, /api/workflow/*
-                                   │
-                            Workflow-движок (шаги, handoff, циклы ревью)
-```
+*A real run, sped up. One message became two tasks. Codex found the bug, fixed it and added a test, Claude reviewed it, and the announcement stopped to wait for the owner.*
 
-Весь код на Rust, страница — один HTML-файл без сборки и внешних зависимостей.
+agentsflow is one program (Rust, no database, no cloud service). It starts the `claude` and `codex` command-line tools you already have and signed in to, and runs them as departments with rules, memory and budgets.
 
-**Режим отделов** (`serve --home`): вы пишете задачи текстом в Telegram, ИИ-оркестратор раскладывает их по отделам, каждый отдел работает в свежих сессиях по своим правилам и памяти, внутреннее принимает оркестратор, внешнее — вы. Описание — [docs/departments.md](docs/departments.md), установка на сервер — [docs/vps.md](docs/vps.md).
+## How it works
 
-## Установка
+1. **You write in plain words**, in Telegram or on the local web page. One message can hold several unrelated tasks.
+2. **An orchestrator sorts it.** It splits the message into tasks, picks a department for each, and asks you first when the work would otherwise be guesswork.
+3. **A department does the work** in fresh sessions: one agent does it, another reviews it, and comments go back until the review passes or the round limit is reached. By default Codex writes and Claude reviews.
+4. **You accept what matters.** Internal results are accepted by the orchestrator. Anything that leaves your computer (a post, a letter, a change in someone else's system) is marked external and waits for you.
 
-Три способа. Всем нужны установленные и авторизованные CLI `claude` и `codex` (см. [Быстрый старт](#быстрый-старт)): установщик их не ставит.
+## Install
 
-**1. Скрипт установки (Linux, macOS, Windows).** Скачивает последний релиз GitHub для вашей платформы, проверяет контрольную сумму SHA-256 и кладёт `agentsflow` в папку пользователя. Не использует `sudo`, не меняет `PATH` и системные настройки: только подсказывает, что сделать.
+You need the [Claude Code](https://code.claude.com/docs) and [Codex](https://github.com/openai/codex) command-line tools, installed and signed in.
 
 ```sh
-# Linux и macOS: ставит в ~/.local/bin
+# Linux and macOS: installs to ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/Venius24/agentsflow/master/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell): ставит в %LOCALAPPDATA%\agentsflow\bin
+# Windows (PowerShell): installs to %LOCALAPPDATA%\agentsflow\bin
 irm https://raw.githubusercontent.com/Venius24/agentsflow/master/install.ps1 | iex
 ```
 
-Если хотите прочитать скрипт до запуска, скачайте `install.sh` или `install.ps1` из корня репозитория и запустите с диска. Оба принимают версию (`AGENTSFLOW_VERSION=v0.1.0` для `install.sh`; `-Version v0.1.0` или переменная `AGENTSFLOW_VERSION` для `install.ps1`) и папку установки (`AGENTSFLOW_INSTALL_DIR`, у `install.ps1` ещё `-InstallDir`). Если релиз ещё не опубликован, скрипт остановится с сообщением; до первого релиза используйте сборку из исходников.
+The script downloads the latest release, verifies its SHA-256 checksum and changes nothing else on your system. You can also take an archive from [Releases](https://github.com/Venius24/agentsflow/releases) or [build from source](docs/reference.en.md#install).
 
-**2. Из архива релиза.** Скачайте архив для своей платформы и `SHA256SUMS` на странице [Releases](https://github.com/Venius24/agentsflow/releases).
-
-| Платформа | Архив |
-|---|---|
-| Linux x86_64 (glibc) | `agentsflow-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS, Apple silicon | `agentsflow-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `agentsflow-x86_64-apple-darwin.tar.gz` |
-| Windows x86_64 | `agentsflow-x86_64-pc-windows-msvc.zip` |
-
-Проверьте сумму (`sha256sum -c --ignore-missing SHA256SUMS` на Linux, `shasum -a 256 -c --ignore-missing SHA256SUMS` на macOS, `Get-FileHash` на Windows), распакуйте и положите бинарь `agentsflow` в папку из `PATH`.
-
-**3. Из исходников.** Нужны Rust (stable, 1.85 или новее) и компилятор C. TLS даёт rustls, поэтому OpenSSL не требуется.
+## First task
 
 ```sh
-git clone https://github.com/Venius24/agentsflow
-cd agentsflow
-cargo build --release      # бинарь: target/release/agentsflow
+agentsflow doctor                 # are git, claude and codex found?
+agentsflow home init ~/home       # settings, orchestrator and a general department
+agentsflow serve --home ~/home    # prints a link to the local page
 ```
 
-После установки проверьте версию и окружение:
+Open the link, press "New task" and write what you need. If a task fits no department, the orchestrator proposes a new one and waits for your yes.
+
+To use it from your phone, create a bot with @BotFather and start with:
 
 ```sh
-agentsflow --version
-agentsflow doctor
+export AGENTSFLOW_TELEGRAM_TOKEN=...     # from @BotFather
+export AGENTSFLOW_TELEGRAM_USERS=...     # your numeric ID, from @userinfobot
+agentsflow serve --home ~/home --telegram
 ```
 
-Если `agentsflow` не находится, папка установки не входит в `PATH`: скрипт установки печатает строку, которую нужно добавить для вашей оболочки.
+To keep it running on a server, see [the VPS guide](docs/vps.en.md).
 
-## Быстрый старт
+Only want two agents side by side on one project, without departments? `agentsflow serve --cwd path/to/project`.
 
-Нужны установленные и авторизованные CLI `claude` и `codex`. Rust нужен только для сборки из исходников.
+## What you get
 
-```sh
-agentsflow serve --cwd path/to/project
-# из клона репозитория, без установки:
-cargo run -p agentsflow-gateway -- serve --cwd path/to/project
-```
+- **Departments.** Each has its own rules, memory, agents, workflow, budget and schedule, in plain text files in a git repository. Agents propose new rules, and only you approve them.
+- **Budgets.** A limit per task and per month. A task that goes over its limit stops and tells you.
+- **Work that survives a restart.** If the program or the computer goes down, a task continues from the interrupted step. If that step had already done something outside, it asks you first.
+- **Silence is noticed.** An agent that hangs is restarted once, then you are asked.
+- **A command guard.** Known destructive commands (`rm -rf` outside the project, `git push --force`, `git reset --hard`, disk and SQL wipes) are denied or need your double confirmation.
+- **GitHub in and out.** A failed CI run, a labelled issue or a `/agent` comment can become a task. The result can come back as a draft pull request, which only you merge.
+- **The same controls in Telegram and on the page:** tasks, files, results, diffs, approvals, spend. There are notifications for Slack, Discord, Mattermost and ntfy too.
 
-Проверка окружения: `agentsflow doctor` показывает, найдены ли `git`, `claude` и `codex` и запускаются ли они. `agentsflow doctor --live` дополнительно даёт каждому агенту одну короткую задачу (немного токенов) и ловит смену формата вывода CLI: так же проверяет её тест `crates/adapters/tests/claude_format.rs` на записанном реальном ходе Claude. В CI настоящих CLI нет, поэтому живую проверку стоит запускать после обновления `claude` или `codex`. С `--home DIR` или `--notify URL` та же проверка отправляет по одному тестовому уведомлению на каждый адрес ([Уведомления наружу](#уведомления-наружу)).
+![The task board: the bug fix is done, the announcement waits for the owner](docs/media/board.png)
 
-Сервер печатает одну строку вида `agentsflow: http://127.0.0.1:7878/?token=…`. Откройте её в браузере.
+## What it costs
 
-- У каждого участника команды своя колонка с лентой, настройками и полем промпта; справа находится оркестратор. Если колонки не помещаются, контейнер прокручивается по горизонтали.
-- Запросы разрешений (запуск команды, запись файла) приходят карточкой с кнопками «Разрешить» / «Отклонить». Диффы показываются до решения.
-- Кнопка «Правки» в шапке колонки собирает все правки агента за сессию по файлам, с номерами строк, где их дал агент. Нажмите номер строки, напишите замечание; замечания уходят агенту одним заданием (`/api/prompt`) с `путь:строка` и цитатой строки. Неотправленные замечания хранит браузер. В режиме отделов то же есть на вкладке «Правки» задачи ([docs/departments.md](docs/departments.md#правки)).
-- Справа оркестратор: выберите workflow, задайте задачу и запустите.
+agentsflow is free. The agents spend your own Claude and Codex plans or API credit. In our runs, sorting a message costs about $0.08 and a short department task $0.20–0.40 at Claude's reported prices. Codex reports tokens but no price, so its work counts toward the dollar budget only after you set prices in `agentsflow.toml`.
 
-По умолчанию Codex работает в песочнице `read-only` и спрашивает разрешение на каждую запись. Для автономной работы: `--sandbox workspace-write`; чтобы не отвечать вручную — `--yes` (автоматически разрешает всё, используйте осознанно).
+## Limits you should know
 
-## Режимы запуска
+- **The guard is not a sandbox.** It recognizes known dangerous commands by their text. A script that does the harm by itself will get past it. Run agentsflow where you would run Claude Code or Codex on their own.
+- **Your Telegram account becomes a key to your computer.** Allow only yourself and turn on two-factor authentication.
+- It serves one owner on one machine. There are no user accounts, and the page listens on `127.0.0.1` only.
+- It depends on the output formats of `claude` and `codex`, and an update of either can break it. After an update run `agentsflow doctor --live`.
+- The project is young, version 0.2. Please [report what breaks](https://github.com/Venius24/agentsflow/issues).
 
-| Команда | Что делает |
-|---|---|
-| `agentsflow serve [--port N] [--cwd DIR] [--team pair\|trio\|FILE] [--allow-bypass] [--workflow FILE]…` | Сервер и веб-страница. `--port 0` — свободный порт. |
-| `agentsflow serve --home DIR [--telegram]` | Режим отделов: оркестратор, очередь задач, расписания ([docs/departments.md](docs/departments.md)). |
-| `agentsflow serve … [--notify URL]…` | Отправлять события в Slack, Discord, ntfy или на свой адрес ([Уведомления наружу](#уведомления-наружу)). |
-| `agentsflow home init DIR` / `home check [DIR]` | Создать дом с общим отделом или проверить его. |
-| `agentsflow watch --home DIR [--once]` | Сторож шлюза: спрашивает `/api/alive`, пишет в Telegram, если шлюз замолчал, и завершает зависший процесс, чтобы автозапуск поднял новый ([docs/departments.md](docs/departments.md#сторож-шлюза)). |
-| `agentsflow team init [FILE]` / `team check <pair\|trio\|FILE>` / `team show` | Создать конфигурацию, проверить команду или показать пресеты. |
-| `agentsflow claude "<prompt>" [--model M] [--cwd DIR] [--yes]` | Один ход Claude, события в консоль, разрешения через `y/N`. |
-| `agentsflow codex "<prompt>" [--sandbox read-only\|workspace-write] [--codex-bin PATH] …` | То же для Codex. |
-| `agentsflow flow <file.toml> --task "<text>" --yes [опции]` | Headless-запуск workflow. `--yes` обязателен: отвечать на разрешения некому. Код выхода 0 — workflow завершён, 1 — провален, 2 — ошибка аргументов. |
+The full threat model is in [SECURITY.md](SECURITY.md).
 
-Общие опции: `--cwd`, `--claude-model`, `--codex-model` (для `serve`/`flow`), `--sandbox`, `--codex-bin`. Бинарь `codex` ищется так: `--codex-bin`, переменная `CODEX_BIN`, установленное приложение (Windows), затем `PATH`.
+## Documentation
 
-## Команда агентов
+- [Departments](docs/departments.en.md): how tasks run, `department.toml`, memory, schedules, GitHub, Telegram
+- [Reference](docs/reference.en.md): commands, teams, permissions, proxy, notifications, workflows, HTTP API
+- [Server installation](docs/vps.en.md)
+- [Contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md)
 
-По умолчанию используется `pair`: участники `claude` и `codex`. Пресет `trio` содержит `lead` (Claude Sonnet 5.5, high), `main` (Terra, medium) и `junior` (Terra, low). Для трёх участников рекомендуется `agentsflow serve --team trio --mail-thread-limit 40`.
+The interface, the bot and the docs are in English and Russian. The language follows your system, or `AGENTSFLOW_LANG=en`.
 
-`agentsflow team init [FILE]` создаёт шаблон `team.toml`, не перезаписывая файл. `agentsflow team check FILE` проверяет его и показывает таблицу; `agentsflow team show` показывает пресеты. Пример своего файла:
+## License
 
-```toml
-[[agent]]
-id = "lead"
-kind = "claude"
-model = "claude-sonnet-5-5"
-effort = "high"
-title = "лидер и ревьюер"
-roles = ["lead", "reviewer"]
-lead = true
-
-[[agent]]
-id = "main"
-kind = "codex"
-roles = ["engineer"]
-```
-
-Запуск: `agentsflow serve --team team.toml`. Допустимы 1–6 участников и ровно один лидер; ID состоят из строчных латинских букв, цифр, `_` и `-`. В почте участники адресуются по ID, в workflow — по ID или роли. Старый `--agents claude,codex` фильтрует `pair` и несовместим с `--team`. Модель из настроек участника имеет приоритет над общим флагом модели.
-
-Режим доступа задаётся отдельно для каждого участника:
-
-| Поле | Значения и наследование |
-|---|---|
-| `mode` | `ask` — спрашивать всё; `auto` — разрешать всё, опасное молча отклоняет guard; `smart` — безобидное разрешает сам, а команды, отмеченные guard, присылает вам на решение (красная карточка с двойным подтверждением, на странице и в Telegram); `bypass` — обход разрешений и песочницы Codex. В пресетах `pair` и `trio` задан `smart`. Если поле не задано, используется `auto` при `--yes`, иначе `ask`. Guard — список известных опасных команд, а не полная защита: он не видит, например, скачивание и запуск чужого скрипта. При `guard = false` режим `smart` разрешает всё. |
-| `sandbox` | Только для Codex: `read-only` или `workspace-write`. Без поля наследуется `--sandbox`, иначе используется `read-only`. В `bypass` поле запрещено. |
-
-В пресете `trio` участники `main` и `junior` используют `workspace-write` и наследуют режим. Для bypass нужно явно подтвердить запуск флагом `--allow-bypass` у `serve` или `flow`; `team check` выводит предупреждение. **Bypass снимает проверки разрешений, а у Codex также песочницу:** используйте его только когда доверяете задаче и окружению. Пример участника без песочницы:
-
-```toml
-[[agent]]
-id = "worker"
-kind = "codex"
-lead = true
-mode = "bypass"
-```
-
-Запуск: `agentsflow serve --team team.toml --allow-bypass`. Глобальный `--sandbox` не принимает `danger-full-access`.
-
-Веб-страница получает состав команды из `/api/state` и показывает колонки в порядке конфигурации. События из старых журналов для неизвестных ID отображаются в отдельных нейтральных колонках.
-
-### Другие агенты (ACP)
-
-Сначала войдите в Gemini CLI и OpenCode в терминале. OpenCode по умолчанию правит файлы без запроса разрешения: `mode` и guard видят только те запросы, которые агент сам присылает.
-
-Участники команды и отделов могут использовать `kind = "gemini"` (`gemini --acp`), `kind = "opencode"` (`opencode acp`) или `kind = "acp"` с обязательным `command = ["gemini", "--acp"]`. Для ACP работают `mode` и `guard`, но не поддерживаются `sandbox` и `effort`; `model` игнорируется. ACP не сообщает число токенов и стоимость, поэтому лимиты расходов не учитывают эти ходы.
-
-Если почта включена, MCP-сервер почты и задач передаётся в `session/new`; его доступность зависит от агента. Guard видит только запросы разрешения и переданные в них данные, включая текст команды, если он есть. Инструменты, которые агент запускает без запроса разрешения, guard проверить не может.
-
-## Единый формат событий
-
-Каждое событие — `Envelope { session, agent, seq, ts_ms, event }`, где `agent` — ID участника или `orchestrator`. Варианты `event` (поле `type`):
-
-`message` · `thinking` · `tool_call` · `tool_result` · `diff` · `permission_request` · `permission_resolved` · `done` · `error` · `handoff` · `workflow` · `note`
-
-Во время ответа SSE передаёт временные `stream_delta` с `block_id`, `thinking` и очередным фрагментом `text`. `stream_end` с теми же `block_id` и `thinking` связывает черновик со следующим полным событием `message` или `thinking`. Полные события остаются прежними. Временные события не попадают в журнал и историю: их `seq` равен последнему записанному номеру, а SSE не присваивает им `id`. После переподключения незаконченный текст виден со следующего фрагмента или целиком после завершения. `AGENTSFLOW_STREAM=off` отключает поток фрагментов.
-
-`thinking` — что агент обдумал перед действием. Claude присылает краткий пересказ своих мыслей (флаг CLI `--thinking-display summarized`), Codex — заголовки рассуждений (`model_reasoning_summary = "detailed"`). Мысли приходят, только когда модель решила подумать: на простой задаче их может не быть. `AGENTSFLOW_THINKING=off` перестаёт их запрашивать; это нужно, если новая версия Claude CLI откажется от недокументированного флага. `note` — записка хозяина агенту отдела и её судьба: `queued`, `delivered`, `dropped`.
-
-Диффы Codex приходят из его `fileChange`; для Claude патч синтезируется из `Write`/`Edit`/`MultiEdit` и показывается раньше запроса разрешения.
-
-Журнал включён по умолчанию: `serve` дописывает события в `.agentsflow/events.jsonl` внутри `--cwd` (папка в `.gitignore`). Другой файл задаёт `--log FILE`, а `--no-log` отключает запись. В журнале вся переписка и команды открытым текстом, не отправляйте его другим. После перезапуска восстанавливаются последние 5000 событий. Всё, что прошлый запуск не успел закончить (запрос разрешения, ход агента, workflow), закрывается событиями с пометкой `interrupted: server restarted`, чтобы страница не показывала мёртвые карточки.
-
-## Экспорт сессии
-
-Кнопки «Экспорт» скачивают текущую историю в Markdown или JSONL.
-Маршрут `GET /api/export?format=md|jsonl` по умолчанию возвращает Markdown.
-Экспорт доступен только с основным токеном; личные токены агентов не подходят.
-
-## HTTP API
-
-Все `/api/*` требуют токен: query `?token=…` или заголовок `x-agentsflow-token`. Исключение одно: `GET /api/alive` отвечает без токена и говорит только `{ok, version}`, чтобы сторож мог проверить шлюз, даже если токен ему недоступен; проверка `Host` на нём остаётся.
-
-| Метод и путь | Назначение |
-|---|---|
-| `GET /api/events` | SSE: сначала вся история (до 5000 событий), затем новые. `id` = `seq`. |
-| `POST /api/prompt` `{agent, text}` | Промпт агенту. 202 / 409 (занят) / 404 / 400. |
-| `POST /api/agent/interrupt` `{agent}` | Прервать текущий ход участника. 200 / 404 / 409 (не занят); только основной токен. |
-| `POST /api/agent/restart` `{agent}` | Остановить ход и перезапустить сессию. 200 / 404 / 409; только основной токен. |
-| `POST /api/permission` `{agent, id, allow}` | Ответ на запрос разрешения. |
-| `GET /api/state` | Рабочая папка, состояние агентов, текущий workflow, `notify`: хосты, форматы и события уведомлений наружу (без адресов). |
-| `GET /api/projects` | Текущий проект и доступные проекты; только основной токен. |
-| `POST /api/project/switch` `{path}` | Сменить проект после остановки работы команды; только основной токен. |
-| `GET /api/health` | Версия, время работы и состояние участников; только основной токен. |
-| `GET /api/team` | Участники команды в порядке конфигурации. |
-| `GET /api/workflows` | Список доступных workflow. |
-| `POST /api/workflow/run` `{name, task}` | Запуск. 202 / 404 / 400 / 409 (уже идёт). |
-| `POST /api/workflow/stop` | Остановка между шагами. Текущий ход агента прервать нельзя, он просто не ожидается. |
-
-Безопасность: сервер слушает только `127.0.0.1`, проверяет заголовок `Host` (защита от DNS rebinding) и `Origin` у POST, токен генерируется при каждом запуске. Страница может одобрять выполнение команд, поэтому не пробрасывайте порт наружу.
-
-## Остановка хода
-
-Кнопка «Стоп» в колонке участника прерывает его текущий ход, сохраняя сессию для следующего промпта.
-Маршрут `POST /api/agent/interrupt` принимает `{agent}` и возвращает 200 при успехе, 404 для неизвестного участника и 409 `not busy`, если он свободен.
-Последняя ошибка агента доступна в `last_error` в `/api/state` и `/api/health`, на странице и в Telegram; успешный ход или перезапуск её очищает. Диагностика сервера записывается в `.agentsflow/server.log` внутри рабочей папки; при старте файл больше 5 МиБ переносится в `server.log.1`.
-
-Маршрут доступен только с основным токеном; личный токен агента получает 403.
-Ожидающие разрешения отклоняются, а ход завершается событием `done` с причиной `interrupted`.
-Ожидающий этот ход шаг workflow завершается ошибкой `interrupted`; почтовые шаги не затрагиваются.
-
-При запуске `serve --projects DIR` можно выбрать проект на странице или в Telegram. В список входят непосредственные папки с `.git` и текущая рабочая папка; флаг можно повторять для нескольких корней. Сначала остановите всех агентов и workflow. У каждого проекта свои история и доска в `<проект>/.agentsflow/`, порт и основной токен при смене сохраняются.
-
-Пример: `.\serve-telegram.ps1 --team trio --projects F:\Dev --cwd F:\Dev\проект`.
-
-## Защита от разрушительных команд (guard)
-
-Guard проверяет текст команды в запросах разрешения инструментов оболочки. По умолчанию он включён у каждого участника; `guard = false` в его блоке `[[agent]]` отключает проверку. В `auto` опасная команда отклоняется автоматически, в `ask` карточка показывает предупреждение и решение принимает человек. В `bypass` запросы разрешений обходятся, поэтому guard не работает. При автоматическом отказе Claude получает причину; протокол ответа Codex передаёт только отказ.
-
-| Правило | Примеры |
-|---|---|
-| `rm-recursive` | Рекурсивное удаление корня проекта, `.git` или пути вне разрешённых каталогов. Разрешены подпапки проекта и временные каталоги. |
-| `git-reset-hard`, `git-clean`, `git-force-push`, `git-discard` | Потеря изменений, переписывание истории или удаление ссылок Git. |
-| `disk` | Форматирование и перезапись диска. |
-| `sql` | Разрушительные SQL-команды, переданные клиенту базы. |
-| `perm` | Рекурсивное изменение прав корня файловой системы. |
-
-Проверка приблизительно разбирает команды и известные обёртки, не запускает процессы и не является песочницей. Сложные конструкции, обфускация, неизвестные обёртки и действия вне оболочки могут остаться незамеченными; неразобранное не блокируется. Пути проверяются лексически, без разрешения символических ссылок. Предупреждение видно на карточке разрешения и в Markdown-экспорте.
-
-## Telegram
-
-Язык бота по умолчанию — русский. Задайте `AGENTSFLOW_LANG=en` для английского или `AGENTSFLOW_LANG=ru` для русского; команда `/lang` переключает язык отдельного чата и сохраняет выбор между перезапусками.
-
-Создайте бота через @BotFather и задайте его токен только в переменной окружения `AGENTSFLOW_TELEGRAM_TOKEN`. В `AGENTSFLOW_TELEGRAM_USERS` перечислите через запятую числовые ID пользователей, которым доверяете; свой ID можно узнать у @userinfobot. Запустите `agentsflow serve --telegram`. Необязательный `AGENTSFLOW_TELEGRAM_API` меняет адрес Bot API для тестирования.
-
-Мост показывает команду и состояние агентов, присылает запросы разрешений с кнопками, результаты workflow, письма оркестратору, сданные на проверку и застрявшие задачи, ошибки и завершения длительных ходов. Опасные команды требуют отдельного подтверждения, BYPASS - подтверждения перед первым заданием.
-
-Telegram может отправлять задания агентам и отвечать на запросы разрешений. **Взлом аккаунта Telegram владельца означает возможность управления его компьютером.** Доверяйте доступ только тем, кому готовы разрешить такие действия; рекомендуется двухфакторная авторизация Telegram. Чтобы отключить отправку заданий, задайте `AGENTSFLOW_TELEGRAM_PROMPTS=0`. Доступ ограничен белым списком, токен не передаётся аргументом запуска.
-
-Всё, что есть на странице, доступно и в боте, под теми же названиями. Внизу чата постоянные кнопки «Команда», «Запросы», «Доска», «Почта», «Ещё».
-
-| Возможность | Страница | Telegram |
-|---|---|---|
-| Состояние команды и агента | «Обзор», чаты | «Команда» → агент, `/team`, `/status`, `/agent <имя>` |
-| Задание агенту | Поле ввода в колонке | «Написать», `/ask <имя> <текст>` |
-| Остановка хода | «Стоп» | ⏹ на карточке агента, `/stop <имя>` |
-| Разрешения и опасные команды | Карточка в «Ждёт вас» | Уведомление с кнопками, «Запросы», `/requests` |
-| Доска: список по колонкам | «Доска» | «Доска», `/board`: вкладки статусов со счётчиками и страницами |
-| Создать задачу | «Новая карточка» | «＋ Новая задача» или `/task <название> \| <описание>` |
-| Карточка: статус, исполнитель, название, описание | Поля карточки | Кнопки «Статус», «Исполнитель», «Название», «Описание» |
-| Запустить, принять, вернуть, в архив | Кнопки карточки | Те же кнопки; принять и архив спрашивают подтверждение |
-| Молчащий запуск отдела | Карточка «молчит N мин» в «Ждёт вас»: подождать, перезапустить шаг, остановить | Карточка «🔇 молчит» с теми же кнопками |
-| Запуск, прерванный перезапуском шлюза и ждущий решения | Карточка «прерван перезапуском, шаг N» с теми же тремя кнопками | Карточка «⏸ прерван перезапуском сервера» с теми же кнопками |
-| Закрывающий комментарий в GitHub | В карточке задачи: «Опубликовать комментарий» / «Не нужно» | Карточка «💬 опубликовать комментарий?» |
-| Перетаскивание карточки | Мышью | Нет: вместо него меню «Статус» |
-| Почта: список, переписка, ответ, новое письмо | «Почта» | «Почта», `/mail`, `/mail <агент> <тема> \| <текст>` |
-| Запуск и остановка workflow | «Workflow» | «Ещё» → «Запуск workflow», `/run`; ⏹ в живом сообщении |
-| Статистика | «Статистика» | «Ещё» → «Статистика», `/stats` |
-| Что делал агент | Журнал в колонке | «Ещё» → «Что делал агент», `/log <имя> [n]` |
-| Правки задачи (режим отделов) | Вкладка «Правки»: файлы, правки, замечания к строкам | «🧾 Правки» в карточке задачи: список файлов и `.diff` документом; замечания к строкам только на странице |
-| Экспорт | Кнопка экспорта | «Ещё» → «Экспорт», `/export md\|jsonl`; файл уходит через серверы Telegram, поэтому бот просит подтвердить один раз |
-| Тишина | Нет | `/mute`, `/unmute`, «Ещё» |
-| Токен страницы и ссылка доступа | Адрес в консоли | Нет: ссылка остаётся на компьютере |
-
-Полный список команд: `/team`, `/requests`, `/board`, `/task`, `/mail`, `/ask`, `/agent`, `/stop`, `/run`, `/stats`, `/log`, `/export`, `/mute`, `/unmute`, `/status`, `/more`, `/help`. Тест проверяет, что каждая команда из меню бота действительно обрабатывается. Экран «Ещё» собирает статистику, запуск workflow, историю агента, экспорт, тишину и справку. Время в сообщениях - UTC.
-
-Сообщения проходят через серверы Telegram и не имеют сквозного шифрования. В них могут попасть команды агентов и части писем; не включайте мост, если в командах или диффах есть секреты.
-
-## Прокси
-
-Если Telegram или сервер модели недоступны из вашей сети, исходящий трафик шлюза и процессов, которые он запускает, можно пустить через прокси: HTTP(S), SOCKS5 или Tor. Адрес один:
-
-- `http://хост:порт`, `https://хост:порт`, `socks5://хост:порт` или `socks5h://хост:порт`. С `socks5h` имена разрешает сам прокси, а для Tor нужно именно так, иначе имена уйдут мимо Tor. Сокращение `tor` значит `socks5h://127.0.0.1:9050` (Tor Browser слушает порт 9150: `socks5h://127.0.0.1:9150`). Если указать `socks5://` на порт 9050 или 9150, программа предупредит об утечке имён.
-- Логин и пароль в адресе допустимы: `http://логин:пароль@хост:порт`. Программа нигде их не показывает: ни в журнале, ни в ошибках, ни в `/api/state`, ни в выводе `doctor`, ни в сообщениях Telegram, ни в `Debug`.
-
-Откуда берётся адрес, от сильного к слабому: флаг `--proxy URL` (у `serve`, `flow`, `watch`, `doctor`, `claude`, `codex`), переменная `AGENTSFLOW_PROXY`, таблица `[proxy]` в `agentsflow.toml` (режим `--home`). `--proxy off` или `AGENTSFLOW_PROXY=off` выключает прокси, даже если он записан в файле. Адрес меняется только перезапуском.
-
-```sh
-# Tor: сначала запустите Tor (служба на порту 9050 или Tor Browser на 9150)
-agentsflow serve --telegram --proxy tor
-```
-
-```toml
-# agentsflow.toml (режим --home)
-[proxy]
-url = "socks5h://127.0.0.1:9050"
-telegram = true     # шлюз -> Telegram (по умолчанию true)
-github = true       # шлюз -> gh и git: события репозитория, pull request (true)
-agents = true       # процессы агентов: claude, codex, ACP (true)
-no_proxy = ["localhost", "127.0.0.1"]   # адреса мимо прокси; loopback в списке всегда
-```
-
-Что идёт через прокси:
-
-- **Telegram.** Опрос, сообщения и передача файлов бота. Сообщения сторожа (`watch`) тоже; а его проверка локального `alive_url` идёт напрямую.
-- **`gh` и `git`.** Вызовы `gh` и `git fetch`/`git push` с `github = true` получают те же переменные окружения. Локальные команды git (`diff`, `log`, клон из папки) прокси не касается. Адреса вида `git@github.com:` идут через ssh, который эти переменные не читает.
-- **Агенты.** Каждому процессу `claude`, `codex` и ACP-агента задаются `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (и строчные варианты) и `NO_PROXY` с `localhost`, `127.0.0.1`, `::1` и вашим `no_proxy`, чтобы обращения агента к самому шлюзу (почта и задачи на 127.0.0.1) не шли через прокси. При `agents = false` ничего не задаётся. Саму переменную `AGENTSFLOW_PROXY` агенты не получают.
-- **Не идёт.** Слушатель шлюза на 127.0.0.1: он сервер, а не клиент.
-
-У отдела может быть свой прокси: `proxy = "http://127.0.0.1:8118"` или `proxy = "off"` в `department.toml` (см. [docs/departments.md](docs/departments.md#прокси)).
-
-Чего прокси не гарантирует:
-
-- **Шлюз не может заставить CLI агента пользоваться прокси.** Он только задаёт переменные окружения; читает ли их CLI и какие адреса понимает, решает сам CLI. Многие CLI на Node в `HTTPS_PROXY` понимают только `http://` и `https://` и игнорируют `socks5://`. Для Tor поднимите мост HTTP в SOCKS (например, Privoxy со строкой `forward-socks5t / 127.0.0.1:9050 .`) и укажите его адрес агентам через `proxy` отдела либо поставьте `agents = false` и задайте прокси в настройках самого CLI. Как ведёт себя ваша версия CLI, программа не проверяет.
-- **Недоступный прокси не обходится.** Если прокси задан, но не отвечает, шлюз не подключается напрямую: запросы к Telegram завершаются ошибкой, в журнале сервера появляется строка с адресом прокси (без пароля), и опрос повторяется с нарастающей паузой. Тихого прямого пути нет: он свёл бы прокси на нет.
-- Переменные с адресом (и паролем) видны процессам того же пользователя, как любые переменные окружения.
-
-Проверка: `agentsflow doctor --live --proxy tor` показывает строку «proxy» с адресом без пароля, принимает ли порт соединения и дошёл ли один настоящий запрос до Telegram через прокси. Включённый прокси виден и на странице (подпись внизу слева и в разделе «Прочее» режима отделов), и на экране «Команда» в боте.
-## Уведомления наружу
-
-Кроме страницы и Telegram, шлюз умеет отправлять события в чужие инструменты: Slack, Discord, Mattermost, ntfy или на свой адрес. Только наружу: шлюз по-прежнему слушает один `127.0.0.1` и ничего снаружи не принимает.
-
-Приходит то, о чём Telegram говорит владельцу, по тем же поводам.
-
-| Событие | Когда |
-|---|---|
-| `needs_owner` | запрос разрешения или опасная команда, вопросы отдела, приёмка результата, который уйдёт наружу, предложение нового отдела, молчащий запуск, предложенное правило |
-| `result` | задача принята или готова |
-| `stuck` | ревью не пройдено, вышло время, бюджет, остановка по лимиту |
-| `error` | ошибка агента или запуска |
-| `task_created` | появилась новая задача (по умолчанию выключено) |
-| `spend_warning` | расход отдела подходит к месячному лимиту или упёрся в него (по умолчанию выключено) |
-
-В уведомлении: вид события, короткий заголовок, отдел, номер и название задачи, одна-две строки обычного текста, расход (если известен), время и версия шлюза. **Ответов агентов, диффов, содержимого файлов и текста команд в нём нет**: адресат — сторонний сервис, а в этом может быть секрет. Из причины остановки берётся только её вид («вышло время», «бюджет»), текст ошибки агента остаётся дома. Названия задач попадают как есть, но `@here`, `@channel`, `@everyone` и упоминания людей обезврежены, так что название не может никого вызвать.
-
-Адрес вебхука Slack или Discord сам является ключом: кто его знает, тот пишет в ваш канал. Поэтому его не печатают ни журнал, ни ошибки, ни `/api/state`, ни `doctor`, ни `home check`: везде только хост. Держите адрес в переменной окружения (`url_env`), а не в файле, который попадёт в git.
-
-В режиме отделов настройка лежит в `agentsflow.toml`:
-
-```toml
-# Slack (подойдёт и Mattermost: тот же формат)
-[[notify]]
-url_env = "SLACK_WEBHOOK_URL"     # адрес читается из переменной окружения
-format = "slack"
-events = ["needs_owner", "result", "stuck", "error"]
-departments = ["dev"]             # пусто: все отделы
-
-# ntfy на телефон: только то, что требует вас
-[[notify]]
-url = "https://ntfy.sh/my-private-topic-1f3a"
-format = "ntfy"
-events = ["needs_owner", "error"]
-```
-
-| Поле | Значение |
-|---|---|
-| `url` или `url_env` | Адрес или имя переменной с адресом (ровно одно из двух). Только `https`; `http` разрешён для `localhost` и `127.0.0.1`. |
-| `format` | `json` (по умолчанию), `slack`, `discord`, `ntfy`. |
-| `events` | Какие события слать. По умолчанию `needs_owner`, `result`, `stuck`, `error`. |
-| `departments` | Только эти отделы. Пусто: все. Событие без отдела (например, запрос разрешения в обычной команде) при заданном фильтре не уходит. |
-| `secret_env` | Имя переменной с ключом подписи. Если задана, к запросу добавляется заголовок `X-Agentsflow-Signature: sha256=<HMAC-SHA256 тела в hex>`. |
-
-Для обычного `serve` (без отделов) адрес задаётся флагом `--notify`, его можно повторять:
-
-```
-agentsflow serve --notify https://hooks.slack.com/services/…
-agentsflow serve --notify env:SLACK_WEBHOOK_URL --notify ntfy=https://ntfy.sh/my-private-topic-1f3a
-```
-
-Формат угадывается по хосту (`hooks.slack.com` — `slack`, `discord.com` — `discord`, `ntfy.sh` — `ntfy`, иначе `json`); его можно назвать явно: `slack=URL`. `env:ИМЯ` берёт адрес из переменной. Адрес в аргументе виден в списке процессов, поэтому на общем сервере лучше `env:` или `agentsflow.toml`. Флаг работает и вместе с `--home`: к `[[notify]]` добавятся ещё адреса.
-
-Форматы:
-
-| `format` | Что уходит |
-|---|---|
-| `json` | Объект: `schema` (1), `event`, `title`, `text`, `department`, `task_id`, `task_title`, `spend_usd`, `timestamp` (UTC, ISO 8601), `timestamp_ms`, `gateway_version`. Поля не пропадают, неизвестные равны `null`. |
-| `slack` | `{"text": …}` с простой разметкой Slack: заголовок жирным, строки, внизу курсивом задача, отдел и расход. `&`, `<`, `>` экранированы, `*`, `~` и обратная кавычка заменены похожими знаками. |
-| `discord` | `{"content": …}` с разметкой Discord, спецсимволы экранированы обратной косой чертой; `allowed_mentions` пуст, ссылки не разворачиваются. |
-| `ntfy` | Обычный текст в теле, заголовки `Title` (не-ASCII кодируется по RFC 2047) и `Priority` (`high` для `needs_owner`, `stuck`, `error`). |
-
-Доставка идёт в фоне и не задерживает ни запуск, ни события: у каждого адреса своя очередь на 100 уведомлений (при переполнении самые старые отбрасываются, в журнале одна строка). Таймаут запроса 10 с. Сетевая ошибка, 5xx и 429 повторяются до трёх попыток с паузой 1 с и 2 с; `Retry-After` в секундах учитывается, но не дольше 30 с. Остальные ответы 4xx не повторяются. Неудача пишется в `.agentsflow/server.log` с хостом и кодом, без адреса. Очередь живёт в памяти: что не успело уйти, пропадёт при перезапуске шлюза. При остановке шлюз даёт отправить накопленное (до 5 с).
-
-Проверка настройки:
-
-```
-agentsflow home check DIR             # адреса по хостам, форматы, события; нет переменной окружения — ошибка
-agentsflow doctor --home DIR          # хост, формат и события каждого адреса
-agentsflow doctor --home DIR --live   # плюс одно тестовое уведомление на каждый адрес: «доставлено (HTTP 200)» или «не доставлено (…)»
-```
-
-`doctor` принимает и `--notify`, если нужно проверить адрес из командной строки. Адреса без URL видны в `GET /api/state` в поле `notify`: `[{host, format, events}]`.
-
-Чего нет: входящих вебхуков (ответить на уведомление нельзя) и гарантии доставки (очередь в памяти, три попытки). Если событие нельзя потерять, ориентируйтесь на Telegram и страницу.
-
-## Задачи (доска)
-
-Карточка содержит заголовок, описание, исполнителя, прогресс, метки, примечание, почтовый тред и время создания/изменения. Статусы: `backlog`, `todo`, `in_progress`, `review`, `done`, `blocked`, `archived`. В журнале `--log` сохраняется полный снимок после каждого изменения; при восстановлении побеждает последний снимок в истории. Максимум 500 неархивных карточек.
-
-| API | Назначение |
-|---|---|
-| `GET /api/tasks?include_archived=0\|1` | Список доски; архив по умолчанию скрыт. |
-| `POST /api/tasks` | Создать карточку с `title`, `description`, `assignee`, `status`, `labels`. |
-| `PATCH /api/tasks/{id}` | Изменить карточку; `assignee: null` снимает исполнителя. |
-| `POST /api/tasks/{id}/dispatch` | Отправить задачу исполнителю по почте и сохранить тред. |
-| `GET /api/tasks/mine` | Задачи текущего агента по его личному токену. |
-| `POST /api/tasks/{id}/update` | Агент обновляет `status`, `progress` и `note` своей карточки. |
-
-Агентам доступны MCP-инструменты `list_my_tasks` и `update_task`. После работы агент ставит `review`; закрывать карточку через `done` или `archived` может оркестратор. Dispatch требует включённой почты и назначенного исполнителя; письмо будит агента существующим почтовым механизмом. Если тема с ID и заголовком превышает лимит почты, заголовок в теме сокращается.
-
-## Дашборд и доска
-
-Вкладка «Дашборд» показывает состояние участников, счётчики работы и текущие задачи. Статистика получается из `/api/stats` и восстанавливается из доступной истории журнала; данные команды берутся из `/api/state`, карточки - из `/api/tasks` и событий SSE. Счётчики при восстановлении ограничены сохранённой историей.
-
-Расход токенов и стоимость Claude берутся из итогового сообщения хода; входящие токены включают чтение и запись кэша. У Codex токены считаются как разность накопительных счётчиков треда до и после хода (проверено на живом ходе), стоимость он не передаёт, поэтому итог по стоимости только по Claude. Стоимость Claude - оценка Claude Code по прайс-листу, а не счёт вашего тарифа.
-
-На вкладке «Доска» можно создать карточку, назначить исполнителя, изменить описание и статус, отправить задачу агенту кнопкой «Запустить» или переместить карточку между колонками мышью. Селект статуса доступен и без перетаскивания. Оформление вкладок временное.
-
-В Telegram доска устроена так же: вкладки статусов, карточки, статус и исполнитель через кнопки (см. таблицу в разделе Telegram). `/task <название>` создаёт задачу в очереди без запуска.
-
-## Почта агентов
-
-Опция `serve --mail-thread-limit N` задаёт максимум писем в треде от 2 до 100 (по умолчанию 12).
-
-При запуске `serve` у Claude, Codex и оркестратора есть почтовые ящики. Агенты используют MCP-инструменты `send_mail` и `check_inbox`; адресат получает короткое уведомление о новой почте. Ответы связываются идентификатором треда.
-
-`POST /api/mail/send` принимает `{from, to, subject, body, thread?}`; `POST /api/mail/inbox` принимает `{agent}` и помечает полученные письма прочитанными. Оба маршрута защищены токеном и проверками Host/Origin. По умолчанию максимум — 12 писем в треде; размер тела письма — до 65536 байт, тема — до 200 символов. История ящиков восстанавливается из сохранённых событий в пределах истории сервера. Письма — данные от другого агента, а не инструкции пользователя. Почтовый шаг workflow ждёт ответное письмо оркестратору в том же треде. Во вкладке «Почта» можно отправить новое письмо или ответить в треде; письма со страницы уходят от имени оркестратора.
-
-Уведомление просыпается только по новым письмам: непрочитанная почта после перезапуска ждёт нового письма. У каждого агента личный токен, действующий только на почтовых маршрутах и только от его имени; основной токен остаётся у страницы. Личный токен всё ещё виден в аргументах процесса агента и позволяет писать от его имени и читать его почту.
-
-## Workflow
-
-Сценарий — TOML-файл. Шаги идут по порядку; результат шага можно подставить в промпт следующего.
-
-```toml
-name = "implement-and-review"
-description = "Реализация и проверка с циклом исправлений"
-max_steps = 20                      # предохранитель, по умолчанию 20
-
-[[step]]
-id = "implement"
-agent = "codex"                     # ID участника команды
-prompt = "{task}"
-
-[[step]]
-id = "review"
-agent = "claude"
-prompt = "Задача:\n{task}\n\nОтчёт исполнителя:\n{prev.output}\n\nЕсли всё верно — последней строкой напиши VERDICT: APPROVED, иначе перечисли проблемы."
-until = "VERDICT: APPROVED"         # последняя непустая строка вывода должна быть ровно такой
-otherwise = "fix"                   # иначе перейти на шаг fix…
-max_loops = 2                       # …не более 2 раз (по умолчанию 2), затем workflow Failed
-next = "end"                        # при успехе завершить
-
-[[step]]
-id = "fix"
-agent = "codex"
-prompt = "Замечания ревьюера:\n{review.output}\n\nИсправь их."
-next = "review"
-```
-
-- В `agent` и `cc` можно указать `@role`: выбирается первый участник с этим тегом, а `@lead` всегда выбирает лидера. В `cc` значение `@others` добавляет остальных участников. Буквальные ID тоже поддерживаются.
-- Плейсхолдеры: `{task}`, `{<id>.output}`, `{prev.output}`, `{team}` (список участников с ролями) и `{@role}` (ID участника роли). Неизвестные роли и повторы получателей выявляются при запуске.
-- Выводом шага считается последнее сообщение агента за ход.
-- `until` проверяет не подстроку, а вердикт: он засчитывается, только если это вся последняя непустая строка вывода (пробелы и markdown-выделение вокруг игнорируются). «NOT VERDICT: APPROVED» или вердикт, за которым идут замечания, не проходят. Берите редкий маркер, который ревьюер не станет писать в замечаниях.
-- Когда промпт строится из чужого вывода, оркестратор публикует `handoff { from, to, step, text }`: на странице это карточка «claude → codex» и пометка «← claude · fix» у промпта в колонке получателя.
-- Ошибки спецификации (дубликаты id, неизвестные шаги и плейсхолдеры, `otherwise` без `until`, неизвестные ключи) ловятся при загрузке.
-- При запуске проверяется, что все `agent` и `cc` входят в текущую команду.
-- Встроены `implement-and-review`, `cross-check`, `mail-review` и `mail-team`; свои файлы подключаются `serve --workflow FILE` (можно несколько раз). Для `pair` инженер — `codex`, ревьюер и лидер — `claude`; для `trio` инженер — `main`, ревьюер и лидер — `lead`, а `junior` участвует в `mail-team`.
-- Для `mode = "mail"` оркестратор отправляет `prompt` письмом указанному `agent` и ждёт ответа себе в том же треде; тело ответа становится выводом шага. Почта доступна только при запуске через `serve`.
-- Необязательный `subject` задаёт тему письма (по умолчанию id шага), `timeout_secs` — время ожидания ответа (по умолчанию 900 секунд, диапазон 1–7200). `until` проверяет последнюю строку ответа, как и у обычного шага.
-- Пример `workflows/mail-review.toml`: Codex реализует задачу, самостоятельно переписывается с Claude в одном треде и присылает оркестратору итог с вердиктом.
-- В почтовом шаге `cc = ["claude"]` отправляет копию того же письма дополнительному агенту в общем треде; эти письма учитываются в лимите треда.
-- `mail-team`: лидер и остальные участники делят файлы по почте, работают и проводят ревью в общем треде; лидер присылает итог с `VERDICT: APPROVED`. Для трёх участников рекомендуется `serve --mail-thread-limit 40`.
-- Одновременно выполняется один workflow.
-
-## Разработка
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test -p agentsflow-adapters -- --ignored   # живые тесты, нужны claude и codex
-```
-
-CI (GitHub Actions) выполняет те же проверки на Linux и Windows и проверяет синтаксис скрипта страницы. Правила для вкладчиков — в [CONTRIBUTING.md](CONTRIBUTING.md) (на английском).
-
-Структура:
-- `crates/events` — формат событий (`Envelope`, `Event`).
-- `crates/adapters` — трейт `Agent`; `claude` (на `claude-codes`) и `codex` (на `codex-codes`).
-- `crates/gateway` — `hub` (шина событий и актор на агента), `server` (axum), `workflow` (движок), `runtime`, `cli`.
-- `web/index.html` — интерфейс. `workflows/` — встроенные сценарии.
-
-## Ограничения
-
-- Протоколы CLI нестабильны: крейты привязаны к версиям `claude` 2.1.x и `codex` 0.16x.
-- Поток текста зависит от формата частичных событий CLI; при несовместимости его можно отключить через `AGENTSFLOW_STREAM=off`.
-- Одна рабочая папка и по одной долгоживущей сессии на агента.
-
-## Безопасность
-
-Как сообщить об уязвимости и какова модель угроз — в [SECURITY.md](SECURITY.md) (на английском).
-
-## Лицензия
-
-MIT, см. файл [LICENSE](LICENSE).
+[MIT](LICENSE)

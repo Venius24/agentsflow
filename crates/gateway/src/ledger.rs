@@ -2,6 +2,7 @@
 //! totals per department and month kept in memory.
 
 use crate::home::Prices;
+use crate::i18n::sayf;
 use agentsflow_events::AgentKind;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -89,8 +90,9 @@ pub fn spent(usd: f64, input: u64, output: u64) -> String {
     if input == 0 && output == 0 {
         return format!("${usd:.2}");
     }
-    format!(
+    sayf!(
         "${usd:.2} · {} → {} токенов",
+        "${usd:.2} · {} → {} tokens",
         tokens_short(input),
         tokens_short(output)
     )
@@ -193,14 +195,24 @@ impl Ledger {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                crate::server_diag!("Не удалось прочитать журнал расходов: {error}");
+                crate::server_diag!(
+                    "{}",
+                    sayf!(
+                        "Не удалось прочитать журнал расходов: {error}",
+                        "Could not read the spend ledger: {error}"
+                    )
+                );
                 damaged += 1;
                 unreadable += 1;
             }
         }
         if damaged > 0 {
             crate::server_diag!(
-                "Журнал расходов: повреждено записей: {damaged}, расход не удалось восстановить: {unreadable}"
+                "{}",
+                sayf!(
+                    "Журнал расходов: повреждено записей: {damaged}, расход не удалось восстановить: {unreadable}",
+                    "Spend ledger: damaged records: {damaged}, spend that could not be recovered: {unreadable}"
+                )
             );
         }
         Self {
@@ -245,7 +257,14 @@ impl Ledger {
             Ok(())
         };
         if let Err(error) = &saved {
-            crate::server_diag!("Расход {} не записан в журнал: {error}", entry.department);
+            crate::server_diag!(
+                "{}",
+                sayf!(
+                    "Расход {} не записан в журнал: {error}",
+                    "Spend of {} was not recorded in the ledger: {error}",
+                    entry.department
+                )
+            );
         }
         inner
             .tokens

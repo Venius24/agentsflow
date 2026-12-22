@@ -1,6 +1,6 @@
-# agentsflow
+# agentsflow reference
 
-[Русский](README.md) · **English**
+[Русский](reference.md) · **English**
 
 The web page is available in Russian and English.
 
@@ -15,9 +15,9 @@ A lightweight gateway for a team of Claude Code and Codex agents. Each team memb
 
 The whole codebase is Rust. The web page is a single HTML file with no build step and no external dependencies.
 
-> **Note on the interface language.** The web page and the Telegram bot are in Russian only for now. In this document, interface labels are quoted in Russian with an English gloss the first time they appear, for example "Разрешить" ("Allow"). The documentation, configuration files and API are in English or language-neutral.
+> **Interface language.** The page follows the browser language and has a switch; the bot, the console and the agents' instructions follow the system language or `AGENTSFLOW_LANG`. `home init` writes the rules of a new home in that language too.
 
-**Departments mode** (`serve --home`): you write tasks as plain text in Telegram, an AI orchestrator distributes them among departments, each department works in fresh sessions under its own rules and memory, the orchestrator accepts internal results, and you accept anything that goes outside. See [docs/departments.en.md](docs/departments.en.md) for how it works and [docs/vps.en.md](docs/vps.en.md) for server installation.
+**Departments mode** (`serve --home`): you write tasks as plain text in Telegram, an AI orchestrator distributes them among departments, each department works in fresh sessions under its own rules and memory, the orchestrator accepts internal results, and you accept anything that goes outside. See [docs/departments.en.md](departments.en.md) for how it works and [docs/vps.en.md](vps.en.md) for server installation.
 
 ## Install
 
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/Venius24/agentsflow/master/install.
 irm https://raw.githubusercontent.com/Venius24/agentsflow/master/install.ps1 | iex
 ```
 
-If you would rather read the script before running it, download `install.sh` or `install.ps1` from the repository root and run it from disk. Both scripts accept a version (`AGENTSFLOW_VERSION=v0.1.0` for `install.sh`; `-Version v0.1.0` or the `AGENTSFLOW_VERSION` variable for `install.ps1`) and a target directory (`AGENTSFLOW_INSTALL_DIR`, or `-InstallDir` for `install.ps1`). If no release has been published yet, the script stops with a message; use the source build below until the first release appears.
+If you would rather read the script before running it, download `install.sh` or `install.ps1` from the repository root and run it from disk. Both scripts accept a version (`AGENTSFLOW_VERSION=v0.2.0` for `install.sh`; `-Version v0.2.0` or the `AGENTSFLOW_VERSION` variable for `install.ps1`) and a target directory (`AGENTSFLOW_INSTALL_DIR`, or `-InstallDir` for `install.ps1`). If no release has been published yet, the script stops with a message; use the source build below until the first release appears.
 
 **2. From a release archive.** Download the archive for your platform and `SHA256SUMS` from the [Releases](https://github.com/Venius24/agentsflow/releases) page.
 
@@ -80,8 +80,8 @@ Environment check: `agentsflow doctor` reports whether `git`, `claude` and `code
 The server prints one line like `agentsflow: http://127.0.0.1:7878/?token=…`. Open it in a browser.
 
 - Each team member has its own column with a feed, settings and a prompt field; the orchestrator is on the right. If the columns do not fit, the container scrolls horizontally.
-- Permission requests (running a command, writing a file) arrive as a card with "Разрешить" ("Allow") and "Отклонить" ("Deny") buttons. Diffs are shown before you decide.
-- The Changes button in an agent's column collects its session changes by file, with line numbers where the agent supplied them. Select a line number and write a comment; comments are sent to the agent as one task (`/api/prompt`), with `path:line` and a quotation of the line. The browser stores unsent comments. In departments mode the task's Changes tab offers the same feature ([docs/departments.en.md](docs/departments.en.md#changes)).
+- Permission requests (running a command, writing a file) arrive as a card with "Allow" and "Deny" buttons. Diffs are shown before you decide.
+- The Changes button in an agent's column collects its session changes by file, with line numbers where the agent supplied them. Select a line number and write a comment; comments are sent to the agent as one task (`/api/prompt`), with `path:line` and a quotation of the line. The browser stores unsent comments. In departments mode the task's Changes tab offers the same feature ([docs/departments.en.md](departments.en.md#changes)).
 - On the right is the orchestrator: pick a workflow, enter a task and start it.
 
 By default Codex runs in the `read-only` sandbox and asks permission for every write. For autonomous work use `--sandbox workspace-write`; to stop answering by hand use `--yes` (it automatically allows everything, so use it deliberately).
@@ -91,10 +91,10 @@ By default Codex runs in the `read-only` sandbox and asks permission for every w
 | Command | What it does |
 |---|---|
 | `agentsflow serve [--port N] [--cwd DIR] [--team pair\|trio\|FILE] [--allow-bypass] [--workflow FILE]…` | Server and web page. `--port 0` picks a free port. |
-| `agentsflow serve --home DIR [--telegram]` | Departments mode: orchestrator, task queue, schedules ([docs/departments.en.md](docs/departments.en.md)). |
+| `agentsflow serve --home DIR [--telegram]` | Departments mode: orchestrator, task queue, schedules ([docs/departments.en.md](departments.en.md)). |
 | `agentsflow serve … [--notify URL]…` | Send events to Slack, Discord, ntfy or your own endpoint ([Outbound notifications](#outbound-notifications)). |
 | `agentsflow home init DIR` / `home check [DIR]` | Create a home with a common department, or check one. |
-| `agentsflow watch --home DIR [--once]` | Gateway watchdog: polls `/api/alive`, writes to Telegram if the gateway goes silent, and kills a hung process so autostart brings up a new one ([docs/departments.en.md](docs/departments.en.md#gateway-watchdog)). |
+| `agentsflow watch --home DIR [--once]` | Gateway watchdog: polls `/api/alive`, writes to Telegram if the gateway goes silent, and kills a hung process so autostart brings up a new one ([docs/departments.en.md](departments.en.md#gateway-watchdog)). |
 | `agentsflow team init [FILE]` / `team check <pair\|trio\|FILE>` / `team show` | Create a configuration, check a team, or show the presets. |
 | `agentsflow claude "<prompt>" [--model M] [--cwd DIR] [--yes]` | One Claude turn, events printed to the console, permissions answered with `y/N`. |
 | `agentsflow codex "<prompt>" [--sandbox read-only\|workspace-write] [--codex-bin PATH] …` | The same for Codex. |
@@ -177,7 +177,7 @@ The journal is on by default: `serve` appends events to `.agentsflow/events.json
 
 ## Session export
 
-The "Экспорт" ("Export") buttons download the current history as Markdown or JSONL.
+The "Export" buttons download the current history as Markdown or JSONL.
 The route `GET /api/export?format=md|jsonl` returns Markdown by default.
 Export is available only with the main token; agents' personal tokens do not work.
 
@@ -205,7 +205,7 @@ Security: the server listens only on `127.0.0.1`, checks the `Host` header (prot
 
 ## Stopping a turn
 
-The "Стоп" ("Stop") button in a member's column interrupts its current turn and keeps the session for the next prompt.
+The "Stop" button in a member's column interrupts its current turn and keeps the session for the next prompt.
 The route `POST /api/agent/interrupt` takes `{agent}` and returns 200 on success, 404 for an unknown member and 409 `not busy` if the member is idle.
 An agent's last error is available as `last_error` in `/api/state` and `/api/health`, on the page and in Telegram; a successful turn or a restart clears it. Server diagnostics are written to `.agentsflow/server.log` in the working folder; at startup a file larger than 5 MiB is moved to `server.log.1`.
 
@@ -233,7 +233,7 @@ The check parses commands and known wrappers approximately, does not run any pro
 
 ## Telegram
 
-The bot defaults to Russian. Set `AGENTSFLOW_LANG=en` for English or `AGENTSFLOW_LANG=ru` for Russian; `/lang` switches the language for the current chat and remembers it across restarts.
+The bot, the console, the gateway's notices and the instructions it writes for the agents are in Russian when your system lists Russian among its languages, and in English otherwise. Set `AGENTSFLOW_LANG=en` or `AGENTSFLOW_LANG=ru` to choose; `/lang` switches the language for the current chat and remembers it across restarts.
 
 Create a bot with @BotFather and give its token only through the environment variable `AGENTSFLOW_TELEGRAM_TOKEN`. In `AGENTSFLOW_TELEGRAM_USERS`, list the numeric IDs of the users you trust, separated by commas; you can find your own ID with @userinfobot. Start `agentsflow serve --telegram`. The optional `AGENTSFLOW_TELEGRAM_API` changes the Bot API address for testing.
 
@@ -241,32 +241,32 @@ The bridge shows the team and the state of agents, and sends permission requests
 
 Telegram can send tasks to agents and answer permission requests. **If the owner's Telegram account is hacked, the attacker can control the owner's computer.** Give access only to people you are ready to allow such actions, and enabling Telegram two-factor authentication is recommended. To turn off sending tasks, set `AGENTSFLOW_TELEGRAM_PROMPTS=0`. Access is limited by an allowlist, and the token is not passed as a launch argument.
 
-Everything on the page is also available in the bot, under the same names. At the bottom of the chat there are permanent buttons "Команда" ("Team"), "Запросы" ("Requests"), "Доска" ("Board"), "Почта" ("Mail") and "Ещё" ("More").
+Everything on the page is also available in the bot, under the same names. At the bottom of the chat there are permanent buttons "Team", "Requests", "Board", "Mail" and "More".
 
 | Capability | Page | Telegram |
 |---|---|---|
-| Team and agent state | "Обзор" ("Overview"), chats | "Команда" → agent, `/team`, `/status`, `/agent <name>` |
-| Task for an agent | Input field in the column | "Написать" ("Write"), `/ask <name> <text>` |
-| Stop a turn | "Стоп" | ⏹ on the agent card, `/stop <name>` |
-| Permissions and dangerous commands | Card in "Ждёт вас" ("Waiting for you") | Notification with buttons, "Запросы", `/requests` |
-| Board: list by column | "Доска" | "Доска", `/board`: status tabs with counters and pages |
-| Create a task | "Новая карточка" ("New card") | "＋ Новая задача" ("＋ New task") or `/task <title> \| <description>` |
-| Card: status, assignee, title, description | Card fields | Buttons "Статус" ("Status"), "Исполнитель" ("Assignee"), "Название" ("Title"), "Описание" ("Description") |
+| Team and agent state | "Overview", chats | "Team" → agent, `/team`, `/status`, `/agent <name>` |
+| Task for an agent | Input field in the column | "Write", `/ask <name> <text>` |
+| Stop a turn | "Stop" | ⏹ on the agent card, `/stop <name>` |
+| Permissions and dangerous commands | Card in "Waiting for you" | Notification with buttons, "Requests", `/requests` |
+| Board: list by column | "Board" | "Board", `/board`: status tabs with counters and pages |
+| Create a task | "New card" | "＋ New task" or `/task <title> \| <description>` |
+| Card: status, assignee, title, description | Card fields | Buttons "Status", "Assignee", "Title", "Description" |
 | Start, accept, return, archive | Card buttons | The same buttons; accept and archive ask for confirmation |
-| A silent department run | A "молчит N мин" ("silent for N min") card in "Ждёт вас": wait, restart the step, stop | A "🔇 молчит" ("🔇 silent") card with the same buttons |
-| A run cut off by a gateway restart that waits for a decision | A "прерван перезапуском, шаг N" ("cut off by a restart, step N") card with the same three buttons | A "⏸ прерван перезапуском сервера" ("⏸ cut off by a server restart") card with the same buttons |
-| Closing comment on GitHub | In the task card: "Опубликовать комментарий" ("Post the comment") / "Не нужно" ("Not needed") | A "💬 опубликовать комментарий?" ("💬 post the comment?") card |
-| Dragging a card | With the mouse | Not available: the "Статус" menu replaces it |
-| Mail: list, thread, reply, new message | "Почта" | "Почта", `/mail`, `/mail <agent> <subject> \| <text>` |
-| Start and stop a workflow | "Workflow" | "Ещё" → "Запуск workflow" ("Run workflow"), `/run`; ⏹ in the live message |
-| Statistics | "Статистика" ("Statistics") | "Ещё" → "Статистика", `/stats` |
-| What the agent did | Journal in the column | "Ещё" → "Что делал агент" ("What the agent did"), `/log <name> [n]` |
+| A silent department run | A "silent for N min" card in "Waiting for you": wait, restart the step, stop | A "🔇 silent" card with the same buttons |
+| A run cut off by a gateway restart that waits for a decision | A "cut off by a restart, step N" card with the same three buttons | A "⏸ cut off by a server restart" card with the same buttons |
+| Closing comment on GitHub | In the task card: "Post the comment" / "Not needed" | A "💬 post the comment?" card |
+| Dragging a card | With the mouse | Not available: the "Status" menu replaces it |
+| Mail: list, thread, reply, new message | "Mail" | "Mail", `/mail`, `/mail <agent> <subject> \| <text>` |
+| Start and stop a workflow | "Workflow" | "More" → "Run workflow", `/run`; ⏹ in the live message |
+| Statistics | "Statistics" | "More" → "Statistics", `/stats` |
+| What the agent did | Journal in the column | "More" → "What the agent did", `/log <name> [n]` |
 | Task changes (departments mode) | Changes tab: files, changes and line comments | "🧾 Changes" in the task card: file list and a `.diff` document; line comments are available only on the page |
-| Export | Export button | "Ещё" → "Экспорт", `/export md\|jsonl`; the file goes through Telegram's servers, so the bot asks you to confirm once |
-| Silence | Not available | `/mute`, `/unmute`, "Ещё" |
+| Export | Export button | "More" → "Export", `/export md\|jsonl`; the file goes through Telegram's servers, so the bot asks you to confirm once |
+| Silence | Not available | `/mute`, `/unmute`, "More" |
 | Page token and access link | The address in the console | Not available: the link stays on the computer |
 
-Full list of commands: `/team`, `/requests`, `/board`, `/task`, `/mail`, `/ask`, `/agent`, `/stop`, `/run`, `/stats`, `/log`, `/export`, `/mute`, `/unmute`, `/status`, `/more`, `/help`. A test checks that every command in the bot's menu is actually handled. The "Ещё" screen gathers statistics, workflow launch, agent history, export, silence and help. Times in messages are UTC.
+Full list of commands: `/team`, `/requests`, `/board`, `/task`, `/mail`, `/ask`, `/agent`, `/stop`, `/run`, `/stats`, `/log`, `/export`, `/mute`, `/unmute`, `/status`, `/more`, `/help`. A test checks that every command in the bot's menu is actually handled. The "More" screen gathers statistics, workflow launch, agent history, export, silence and help. Times in messages are UTC.
 
 Messages pass through Telegram's servers and are not end-to-end encrypted. They may contain agent commands and parts of mail; do not enable the bridge if commands or diffs contain secrets.
 
@@ -301,7 +301,7 @@ What goes through the proxy:
 - **Agents.** Every `claude`, `codex` and ACP agent process gets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (and the lowercase variants) and a `NO_PROXY` with `localhost`, `127.0.0.1`, `::1` and your `no_proxy`, so the agent's own calls back to the gateway (mail and tasks on 127.0.0.1) skip the proxy. With `agents = false` nothing is set. Agents do not receive `AGENTSFLOW_PROXY` itself.
 - **Not proxied.** The gateway's listener on 127.0.0.1: it is a server, not a client.
 
-A department can have its own proxy: `proxy = "http://127.0.0.1:8118"` or `proxy = "off"` in `department.toml` (see [docs/departments.en.md](docs/departments.en.md#proxy)).
+A department can have its own proxy: `proxy = "http://127.0.0.1:8118"` or `proxy = "off"` in `department.toml` (see [docs/departments.en.md](departments.en.md#proxy)).
 
 What a proxy does not guarantee:
 
@@ -379,7 +379,7 @@ Checking the setup:
 ```
 agentsflow home check DIR             # destinations by host, formats, events; a missing environment variable is an error
 agentsflow doctor --home DIR          # host, format and events of each destination
-agentsflow doctor --home DIR --live   # plus one test notification per destination: "доставлено (HTTP 200)" (delivered) or "не доставлено (…)" (not delivered)
+agentsflow doctor --home DIR --live   # plus one test notification per destination: "delivered (HTTP 200)" or "not delivered (…)"
 ```
 
 `doctor` also takes `--notify` when you want to check a URL from the command line. The destinations without their URLs are in `GET /api/state` under `notify`: `[{host, format, events}]`.
@@ -403,11 +403,11 @@ Agents have the MCP tools `list_my_tasks` and `update_task`. After finishing wor
 
 ## Dashboard and board
 
-The "Дашборд" ("Dashboard") tab shows the state of members, work counters and current tasks. Statistics come from `/api/stats` and are rebuilt from the available journal history; team data comes from `/api/state`, and cards from `/api/tasks` and SSE events. After a restore, the counters are limited to the saved history.
+The "Dashboard" tab shows the state of members, work counters and current tasks. Statistics come from `/api/stats` and are rebuilt from the available journal history; team data comes from `/api/state`, and cards from `/api/tasks` and SSE events. After a restore, the counters are limited to the saved history.
 
 Claude's token usage and cost come from the final message of a turn; input tokens include cache reads and writes. For Codex, tokens are counted as the difference between the thread's cumulative counters before and after the turn (checked on a live turn). It does not report cost, so the cost total covers Claude only. Claude's cost is Claude Code's estimate from the price list, not the bill for your plan.
 
-On the "Доска" ("Board") tab you can create a card, assign an assignee, change the description and status, send the task to an agent with the "Запустить" ("Start") button, or move a card between columns with the mouse. The status selector is available without dragging. The styling of the tabs is temporary.
+On the "Board" tab you can create a card, assign an assignee, change the description and status, send the task to an agent with the "Start" button, or move a card between columns with the mouse. The status selector is available without dragging. The styling of the tabs is temporary.
 
 In Telegram the board works the same way: status tabs, cards, status and assignee through buttons (see the table in the Telegram section). `/task <title>` creates a task in the queue without starting it.
 
@@ -417,7 +417,7 @@ The option `serve --mail-thread-limit N` sets the maximum number of messages in 
 
 When `serve` starts, Claude, Codex and the orchestrator have mailboxes. Agents use the MCP tools `send_mail` and `check_inbox`; the recipient gets a short notification about new mail. Replies are linked by a thread identifier.
 
-`POST /api/mail/send` takes `{from, to, subject, body, thread?}`; `POST /api/mail/inbox` takes `{agent}` and marks the received messages as read. Both routes are protected by the token and the Host/Origin checks. By default the maximum is 12 messages per thread; the message body is up to 65536 bytes and the subject up to 200 characters. Mailbox history is restored from the saved events, within the server's history. Mail is data from another agent, not instructions from the user. A workflow mail step waits for a reply addressed to the orchestrator in the same thread. In the "Почта" ("Mail") tab you can send a new message or reply in a thread; messages sent from the page go out in the orchestrator's name.
+`POST /api/mail/send` takes `{from, to, subject, body, thread?}`; `POST /api/mail/inbox` takes `{agent}` and marks the received messages as read. Both routes are protected by the token and the Host/Origin checks. By default the maximum is 12 messages per thread; the message body is up to 65536 bytes and the subject up to 200 characters. Mailbox history is restored from the saved events, within the server's history. Mail is data from another agent, not instructions from the user. A workflow mail step waits for a reply addressed to the orchestrator in the same thread. In the "Mail" tab you can send a new message or reply in a thread; messages sent from the page go out in the orchestrator's name.
 
 The notification wakes an agent only for new messages: unread mail waits for a new message after a restart. Each agent has a personal token that works only on the mail routes and only on its own behalf; the main token stays with the page. The personal token is still visible in the agent's process arguments and allows writing in its name and reading its mail.
 
@@ -475,7 +475,7 @@ cargo test --workspace
 cargo test -p agentsflow-adapters -- --ignored   # live tests, need claude and codex
 ```
 
-CI (GitHub Actions) runs the same checks on Linux and Windows and checks the syntax of the page script. See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution rules.
+CI (GitHub Actions) runs the same checks on Linux and Windows and checks the syntax of the page script. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the contribution rules.
 
 Layout:
 - `crates/events`: the event format (`Envelope`, `Event`).
@@ -491,8 +491,8 @@ Layout:
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the threat model.
+See [SECURITY.md](../SECURITY.md) for how to report a vulnerability and for the threat model.
 
 ## License
 
-MIT, see the [LICENSE](LICENSE) file.
+MIT, see the [LICENSE](../LICENSE) file.

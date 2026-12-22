@@ -3,6 +3,7 @@
 //! and applies it through [`Runs`], so the model never touches the board
 //! directly.
 
+use crate::i18n::{say, sayf, templates_en};
 use crate::{
     home::Home,
     ledger,
@@ -27,13 +28,19 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 const RESULT_LIMIT: usize = 6000;
 /// Subject of a mail that carries a task result: the chat adds its file buttons.
 pub const RESULT_SUBJECT: &str = "Итог задачи ";
+pub const RESULT_SUBJECT_EN: &str = "Result of task ";
 /// How many closed tasks the orchestrator sees, newest first.
 const RECENT_CLOSED: usize = 8;
 const DIALOG_FILE: &str = "dialog.jsonl";
 /// Exchanges of the conversation each session gets; every session starts fresh.
 const DIALOG_TURNS: usize = 6;
 const DIALOG_TEXT: usize = 600;
-pub(crate) const INBOX_SAVE_ERROR: &str = "Не удалось сохранить задание. Проверьте диск.";
+pub(crate) fn inbox_save_error() -> &'static str {
+    say(
+        "Не удалось сохранить задание. Проверьте диск.",
+        "Could not save the task. Check the disk.",
+    )
+}
 
 #[derive(Clone)]
 pub struct Orchestrator {
@@ -92,7 +99,7 @@ impl Orchestrator {
     pub fn message_with_files(&self, text: &str, files: Vec<String>) -> Result<(), String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err("пустое сообщение".into());
+            return Err(say("пустое сообщение", "empty message").into());
         }
         self.tx
             .try_send(Trigger::Owner(text.to_owned(), files, None))
@@ -115,7 +122,11 @@ impl Orchestrator {
             .count()
             >= 32
         {
-            return Err("Очередь оркестратора заполнена. Повторите позже.".into());
+            return Err(say(
+                "Очередь оркестратора заполнена. Повторите позже.",
+                "The orchestrator's queue is full. Try again later.",
+            )
+            .into());
         }
         let permit = self.tx.try_reserve().map_err(queue_error)?;
         let tmp = path.with_extension("tmp");
@@ -129,8 +140,14 @@ impl Orchestrator {
             std::fs::rename(&tmp, path)
         })();
         if let Err(error) = saved {
-            crate::server_diag!("telegram: не записано входящее задание {key}: {error}");
-            return Err(INBOX_SAVE_ERROR.into());
+            crate::server_diag!(
+                "{}",
+                sayf!(
+                    "telegram: не записано входящее задание {key}: {error}",
+                    "telegram: incoming message {key} was not saved: {error}"
+                )
+            );
+            return Err(inbox_save_error().into());
         }
         permit.send(Trigger::Owner(text.to_owned(), files, Some(key.to_owned())));
         Ok(())
@@ -139,8 +156,13 @@ impl Orchestrator {
 
 fn queue_error<T>(error: mpsc::error::TrySendError<T>) -> String {
     match error {
-        mpsc::error::TrySendError::Full(_) => "Очередь оркестратора заполнена. Повторите позже.",
-        mpsc::error::TrySendError::Closed(_) => "оркестратор остановлен",
+        mpsc::error::TrySendError::Full(_) => say(
+            "Очередь оркестратора заполнена. Повторите позже.",
+            "The orchestrator's queue is full. Try again later.",
+        ),
+        mpsc::error::TrySendError::Closed(_) => {
+            say("оркестратор остановлен", "the orchestrator is stopped")
+        }
     }
     .into()
 }
@@ -177,12 +199,24 @@ impl Engine {
                             self.handle(Trigger::Owner(text, files, Some(key)), &mut events)
                                 .await;
                         }
-                        None => crate::server_diag!("telegram: входящее задание {key} не читается"),
+                        None => crate::server_diag!(
+                            "{}",
+                            sayf!(
+                                "telegram: входящее задание {key} не читается",
+                                "telegram: incoming message {key} cannot be read"
+                            )
+                        ),
                     }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => crate::server_diag!("telegram: входящая очередь не читается: {error}"),
+            Err(error) => crate::server_diag!(
+                "{}",
+                sayf!(
+                    "telegram: входящая очередь не читается: {error}",
+                    "telegram: the incoming queue cannot be read: {error}"
+                )
+            ),
         }
         for task in self.runs.hub().tasks(false) {
             self.observe(&task);
@@ -283,8 +317,15 @@ impl Engine {
         });
         if saved.is_err() {
             self.tell(
-                "Расход оркестратора не записан",
-                "Проверьте диск и права доступа к журналу расходов.".into(),
+                say(
+                    "Расход оркестратора не записан",
+                    "The orchestrator's spend was not recorded",
+                ),
+                say(
+                    "Проверьте диск и права доступа к журналу расходов.",
+                    "Check the disk and the access rights to the spend ledger.",
+                )
+                .into(),
             );
         }
     }
@@ -309,7 +350,11 @@ impl Engine {
                 }
                 Err(error) => {
                     crate::server_diag!(
-                        "telegram: не удалено обработанное входящее задание: {error}"
+                        "{}",
+                        sayf!(
+                            "telegram: не удалено обработанное входящее задание: {error}",
+                            "telegram: a handled incoming message was not removed: {error}"
+                        )
                     );
                 }
             }
@@ -325,15 +370,18 @@ impl Engine {
         if !home.config.orchestrator.enabled {
             if let Trigger::Owner(..) = trigger {
                 self.tell(
-                    "Оркестратор выключен",
-                    "Сообщение не разобрано: в agentsflow.toml [orchestrator] enabled = false. Создайте задачу вручную.".into(),
+                    say("Оркестратор выключен", "The orchestrator is off"),
+                    say("Сообщение не разобрано: в agentsflow.toml [orchestrator] enabled = false. Создайте задачу вручную.", "The message was not handled: agentsflow.toml has [orchestrator] enabled = false. Create the task by hand.").into(),
                 );
             }
             if let Trigger::Request { parent, .. } = &trigger {
                 fail_request(
                     &self.runs,
                     parent,
-                    "оркестратор выключен, заказ не оформлен",
+                    say(
+                        "оркестратор выключен, заказ не оформлен",
+                        "the orchestrator is off, the order was not placed",
+                    ),
                 );
             }
             return false;
@@ -361,10 +409,23 @@ impl Engine {
             {
                 Ok(plan) => Ok(plan),
                 Err(error) => {
-                    crate::server_diag!("telegram: сохранённый план не читается: {error}");
+                    crate::server_diag!(
+                        "{}",
+                        sayf!(
+                            "telegram: сохранённый план не читается: {error}",
+                            "telegram: the saved plan cannot be read: {error}"
+                        )
+                    );
                     self.tell(
-                        "Задание ждёт восстановления",
-                        "Сохранённый план не читается. Проверьте журнал шлюза.".into(),
+                        say(
+                            "Задание ждёт восстановления",
+                            "A message is waiting to be recovered",
+                        ),
+                        say(
+                            "Сохранённый план не читается. Проверьте журнал шлюза.",
+                            "The saved plan cannot be read. Check the gateway log.",
+                        )
+                        .into(),
                     );
                     return true;
                 }
@@ -388,10 +449,23 @@ impl Engine {
                     std::fs::rename(temp, path)
                 })();
                 if let Err(error) = saved {
-                    crate::server_diag!("telegram: план задания не записан: {error}");
+                    crate::server_diag!(
+                        "{}",
+                        sayf!(
+                            "telegram: план задания не записан: {error}",
+                            "telegram: the plan was not saved: {error}"
+                        )
+                    );
                     self.tell(
-                        "Задание ждёт восстановления",
-                        "Не удалось сохранить план. Проверьте диск.".into(),
+                        say(
+                            "Задание ждёт восстановления",
+                            "A message is waiting to be recovered",
+                        ),
+                        say(
+                            "Не удалось сохранить план. Проверьте диск.",
+                            "Could not save the plan. Check the disk.",
+                        )
+                        .into(),
                     );
                     return true;
                 }
@@ -399,14 +473,18 @@ impl Engine {
             outcome
         };
         let kind = match &trigger {
-            Trigger::Owner(..) => "сообщение".to_owned(),
-            Trigger::Review(id) => format!("приёмка {id}"),
-            Trigger::Request { parent, .. } => format!("заказ от {parent}"),
+            Trigger::Owner(..) => say("сообщение", "message").to_owned(),
+            Trigger::Review(id) => sayf!("приёмка {id}", "acceptance of {id}"),
+            Trigger::Request { parent, .. } => sayf!("заказ от {parent}", "order from {parent}"),
         };
         if let Err(error) = &outcome {
             crate::diag::diag(
                 "WARN",
-                &format!("оркестратор {}, {kind}: {error}", self.session),
+                &sayf!(
+                    "оркестратор {}, {kind}: {error}",
+                    "orchestrator {}, {kind}: {error}",
+                    self.session
+                ),
             );
         }
         match (outcome, &trigger) {
@@ -414,8 +492,9 @@ impl Engine {
                 let report = apply(&self.runs, &trigger, plan.actions);
                 crate::diag::diag(
                     "INFO",
-                    &format!(
+                    &sayf!(
                         "оркестратор {}, {kind}: {}",
+                        "orchestrator {}, {kind}: {}",
                         self.session,
                         report.join("; ")
                     ),
@@ -432,32 +511,43 @@ impl Engine {
                 }
                 let storage_failed = report
                     .iter()
-                    .any(|line| line.ends_with(crate::hub::TASK_SAVE_ERROR));
+                    .any(|line| line.ends_with(crate::hub::task_save_error()));
                 if !body.is_empty() {
                     let subject = match &trigger {
-                        Trigger::Owner(..) => "Разобрал сообщение",
-                        Trigger::Review(_) => "Приёмка",
-                        Trigger::Request { .. } => "Заказ отдела",
+                        Trigger::Owner(..) => say("Разобрал сообщение", "Sorted your message"),
+                        Trigger::Review(_) => say("Приёмка", "Acceptance"),
+                        Trigger::Request { .. } => say("Заказ отдела", "Department order"),
                     };
                     self.tell(subject, body);
                 }
                 return storage_failed;
             }
             (Err(error), Trigger::Owner(text, ..)) => self.tell(
-                "Не смог разобрать сообщение",
-                format!(
+                say("Не смог разобрать сообщение", "Could not sort the message"),
+                sayf!(
                     "{error}\n\nСообщение: {}\nПовторите его или создайте задачу вручную.",
+                    "{error}\n\nMessage: {}\nSend it again or create the task by hand.",
                     short(text, 300)
                 ),
             ),
             (Err(error), Trigger::Request { parent, .. }) => {
-                fail_request(&self.runs, parent, &format!("заказ не оформлен: {error}"));
+                fail_request(
+                    &self.runs,
+                    parent,
+                    &sayf!(
+                        "заказ не оформлен: {error}",
+                        "the order was not placed: {error}"
+                    ),
+                );
             }
             (Err(error), Trigger::Review(id)) => {
                 let _ = self.runs.to_owner(AgentId::from(FROM), id);
                 self.tell(
-                    "Приёмка не удалась",
-                    format!("{error}\n\nРезультат задачи {id} ждёт вашей приёмки."),
+                    say("Приёмка не удалась", "Acceptance failed"),
+                    sayf!(
+                        "{error}\n\nРезультат задачи {id} ждёт вашей приёмки.",
+                        "{error}\n\nThe result of task {id} is waiting for you to accept it."
+                    ),
                 );
             }
         }
@@ -476,7 +566,7 @@ impl Engine {
             mode: Some(AccessMode::Smart),
             sandbox: None,
             guard: true,
-            title: "оркестратор".into(),
+            title: say("оркестратор", "orchestrator").into(),
             roles: vec!["lead".into()],
             lead: true,
             sites: Vec::new(),
@@ -504,7 +594,7 @@ impl Engine {
             self.runs.hub(),
             &agents,
             &spec,
-            "разбор",
+            say("разбор", "triage"),
             id.as_str(),
             stop_rx,
         )
@@ -514,12 +604,23 @@ impl Engine {
             actor.shutdown().await;
         }
         let _ = handle.await;
-        result.map_err(|error| format!("сессия оркестратора: {error}"))?;
+        result.map_err(|error| {
+            sayf!(
+                "сессия оркестратора: {error}",
+                "orchestrator session: {error}"
+            )
+        })?;
         history
             .into_iter()
             .last()
             .map(|record| record.output)
-            .ok_or_else(|| "оркестратор ничего не ответил".into())
+            .ok_or_else(|| {
+                say(
+                    "оркестратор ничего не ответил",
+                    "the orchestrator did not answer",
+                )
+                .into()
+            })
     }
 
     fn tell(&self, subject: &str, body: String) {
@@ -559,13 +660,13 @@ fn risk_name(risk: Risk) -> &'static str {
 
 fn state_name(state: WorkState) -> &'static str {
     match state {
-        WorkState::Queued => "в очереди",
-        WorkState::Waiting => "ждёт хозяина",
-        WorkState::Running => "в работе",
-        WorkState::Stuck => "застряла",
-        WorkState::Review => "на приёмке",
-        WorkState::Done => "готово",
-        WorkState::Cancelled => "отменена",
+        WorkState::Queued => say("в очереди", "queued"),
+        WorkState::Waiting => say("ждёт хозяина", "waiting for the owner"),
+        WorkState::Running => say("в работе", "in progress"),
+        WorkState::Stuck => say("застряла", "stuck"),
+        WorkState::Review => say("на приёмке", "in review"),
+        WorkState::Done => say("готово", "done"),
+        WorkState::Cancelled => say("отменена", "cancelled"),
     }
 }
 
@@ -643,10 +744,11 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
     let mut out = String::new();
     let rules = home.orchestrator_rules();
     out.push_str(rules.trim());
-    out.push_str("\n\n# Отделы\n\n");
+    out.push_str(say("\n\n# Отделы\n\n", "\n\n# Departments\n\n"));
     for dept in home.departments.values() {
-        out.push_str(&format!(
+        out.push_str(&sayf!(
             "- `{}` — {}: {} (риск по умолчанию {}; {})\n",
+            "- `{}` — {}: {} (default risk {}; {})\n",
             dept.id,
             dept.title,
             dept.description,
@@ -667,7 +769,7 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
         .filter(|(_, work)| !matches!(work.state, WorkState::Done | WorkState::Cancelled))
         .collect();
     if !open.is_empty() {
-        out.push_str("\n# Открытые задачи\n\n");
+        out.push_str(say("\n# Открытые задачи\n\n", "\n# Open tasks\n\n"));
         for (task, work) in open {
             out.push_str(&format!(
                 "- `{}` [{}, {}, {}] {}\n",
@@ -678,13 +780,18 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
                 task.title
             ));
             if work.state == WorkState::Queued && !work.depends_on.is_empty() {
-                out.push_str(&format!(
+                out.push_str(&sayf!(
                     "  - ждёт задачи: {}\n",
+                    "  - waits for tasks: {}\n",
                     work.depends_on.join(", ")
                 ));
             }
             for question in work.questions.iter().filter(|q| q.answer.is_none()) {
-                out.push_str(&format!("  - открытый вопрос: {}\n", question.text));
+                out.push_str(&sayf!(
+                    "  - открытый вопрос: {}\n",
+                    "  - open question: {}\n",
+                    question.text
+                ));
             }
         }
     }
@@ -695,7 +802,10 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
         .collect();
     closed.sort_by_key(|(task, _)| std::cmp::Reverse(task.updated_ms));
     if !closed.is_empty() {
-        out.push_str("\n# Недавно закрытые задачи (сначала новые)\n\n");
+        out.push_str(say(
+            "\n# Недавно закрытые задачи (сначала новые)\n\n",
+            "\n# Recently closed tasks (newest first)\n\n",
+        ));
         for (task, work) in closed.into_iter().take(RECENT_CLOSED) {
             out.push_str(&format!(
                 "- `{}` [{}, {}] {}: {}\n",
@@ -710,27 +820,39 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
     if matches!(trigger, Trigger::Owner(..)) {
         let dialog = recent_dialog(home);
         if !dialog.is_empty() {
-            out.push_str("\n# Последние сообщения (для понимания, что имел в виду хозяин)\n\n");
+            out.push_str(say(
+                "\n# Последние сообщения (для понимания, что имел в виду хозяин)\n\n",
+                "\n# Recent messages (to understand what the owner meant)\n\n",
+            ));
             for (owner, reply) in dialog {
-                out.push_str(&format!("- Хозяин: {owner}\n  Ты: {reply}\n"));
+                out.push_str(&sayf!(
+                    "- Хозяин: {owner}\n  Ты: {reply}\n",
+                    "- Owner: {owner}\n  You: {reply}\n"
+                ));
             }
         }
     }
     match trigger {
         Trigger::Owner(text, files, _) => {
-            out.push_str("\n# Сообщение хозяина\n\n");
+            out.push_str(say(
+                "\n# Сообщение хозяина\n\n",
+                "\n# The owner's message\n\n",
+            ));
             out.push_str(text.trim());
             if !files.is_empty() {
-                out.push_str("\n\nК сообщению приложены файлы:\n");
+                out.push_str(say(
+                    "\n\nК сообщению приложены файлы:\n",
+                    "\n\nFiles attached to the message:\n",
+                ));
                 for file in files {
                     out.push_str(&format!("- {}\n", file.rsplit('/').next().unwrap_or(file)));
                 }
                 out.push_str(
-                    "Шлюз сам положит их в папку каждой задачи из этого сообщения и назовёт в брифе. Ты их не открываешь: упомяни в постановке, что с ними сделать.",
+                    say("Шлюз сам положит их в папку каждой задачи из этого сообщения и назовёт в брифе. Ты их не открываешь: упомяни в постановке, что с ними сделать.", "The gateway itself puts them into the folder of every task from this message and names them in the brief. You do not open them: say in the task text what to do with them."),
                 );
             }
             out.push_str(
-                "\n\nСначала пойми, чего он хочет:\n\
+                say("\n\nСначала пойми, чего он хочет:\n\
                  - Просит показать итог, результат, отчёт или файл: show_result. «Последний» значит \
                  самая свежая задача с готовым результатом. Не пересказывай итог сам, его пришлёт шлюз.\n\
                  - Отвечает на открытый вопрос задачи: answer. Его ответ важнее формулировки вопроса.\n\
@@ -738,16 +860,20 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
                  - Спрашивает, что происходит: ответь в message по спискам выше, без новых задач.\n\
                  - Просит сделать новую работу: разложи на задачи по отделам.\n\
                  Если неясно, о какой задаче речь, но вариант один, бери его; вариантов несколько — \
-                 коротко назови их и спроси, какой.\n",
+                 коротко назови их и спроси, какой.\n", "\n\nFirst work out what the owner wants:\n- Asks to show an outcome, result, report or file: show_result. “The last one” means the most recent task with a finished result. Do not retell the outcome, the gateway sends it.\n- Answers an open question of a task: answer. The answer outweighs the wording of the question.\n- Asks to close, remove or cancel tasks: close_task for each.\n- Asks what is going on: answer in message from the lists above, without new tasks.\n- Asks for new work: split it into tasks for departments.\nIf it is unclear which task is meant but there is only one candidate, take it; if there are several, name them briefly and ask which one.\n"),
             );
         }
         Trigger::Review(id) => {
-            out.push_str("\n# Результат на приёмку\n\n");
+            out.push_str(say(
+                "\n# Результат на приёмку\n\n",
+                "\n# Result to accept\n\n",
+            ));
             if let Some(task) = tasks.iter().find(|task| &task.id == id)
                 && let Some(work) = &task.work
             {
-                out.push_str(&format!(
+                out.push_str(&sayf!(
                     "Задача `{}` «{}», отдел `{}`, риск {}.\n\n## Постановка\n\n{}\n",
+                    "Task `{}` “{}”, department `{}`, risk {}.\n\n## Task text\n\n{}\n",
                     task.id,
                     task.title,
                     work.department,
@@ -760,32 +886,46 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
                     .filter_map(|q| q.answer.as_ref().map(|answer| (&q.text, answer)))
                     .collect();
                 if !answered.is_empty() {
-                    out.push_str("\n## Ответы хозяина\n\n");
+                    out.push_str(say(
+                        "\n## Ответы хозяина\n\n",
+                        "\n## The owner's answers\n\n",
+                    ));
                     for (question, answer) in answered {
-                        out.push_str(&format!("- {question}\n  Ответ: {}\n", answer.trim()));
+                        out.push_str(&sayf!(
+                            "- {question}\n  Ответ: {}\n",
+                            "- {question}\n  Answer: {}\n",
+                            answer.trim()
+                        ));
                     }
                 }
                 if !work.review_notes.is_empty() {
-                    out.push_str("\n## Прошлые замечания\n\n");
+                    out.push_str(say(
+                        "\n## Прошлые замечания\n\n",
+                        "\n## Earlier comments\n\n",
+                    ));
                     for note in &work.review_notes {
                         out.push_str(&format!("- {note}\n"));
                     }
                 }
-                out.push_str("\n## Результат\n\n");
+                out.push_str(say("\n## Результат\n\n", "\n## Result\n\n"));
                 out.push_str(&short(&result_text(home, work), RESULT_LIMIT));
                 let files = handed_files(home, id, work);
                 if !files.is_empty() {
                     out.push_str(
-                        "\n\n## Файлы задачи\n\nВсе задачи, которые ты создашь на этой приёмке, \
-                         получат эти файлы во входных данных; в постановке называй файл по имени:\n",
+                        say("\n\n## Файлы задачи\n\nВсе задачи, которые ты создашь на этой приёмке, \
+                         получат эти файлы во входных данных; в постановке называй файл по имени:\n", "\n\n## Task files\n\nEvery task you create during this acceptance gets these files in its input data; refer to a file by name in the task text:\n"),
                     );
                     for (path, size) in files {
                         let name = path.rsplit('/').next().unwrap_or(&path);
-                        out.push_str(&format!("- {name} ({} КБ)\n", size.div_ceil(1024)));
+                        out.push_str(&sayf!(
+                            "- {name} ({} КБ)\n",
+                            "- {name} ({} KB)\n",
+                            size.div_ceil(1024)
+                        ));
                     }
                 }
-                out.push_str(&format!(
-                    "\n\nПрими (accept), верни (return_task) или отдай хозяину (send_to_owner) задачу `{}`.\n",
+                out.push_str(&sayf!(
+                    "\n\nПрими (accept), верни (return_task) или отдай хозяину (send_to_owner) задачу `{}`.\n", "\n\nAccept (accept), return (return_task) or hand to the owner (send_to_owner) task `{}`.\n",
                     task.id
                 ));
             }
@@ -795,12 +935,12 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
             text,
             files,
         } => {
-            out.push_str("\n# Заказ отдела\n\n");
+            out.push_str(say("\n# Заказ отдела\n\n", "\n# Department order\n\n"));
             if let Some(task) = tasks.iter().find(|task| &task.id == parent)
                 && let Some(work) = &task.work
             {
-                out.push_str(&format!(
-                    "Отдел `{}` по задаче `{}` «{}» просит работу другого отдела:\n\n{}\n\n",
+                out.push_str(&sayf!(
+                    "Отдел `{}` по задаче `{}` «{}» просит работу другого отдела:\n\n{}\n\n", "Department `{}`, working on task `{}` “{}”, asks another department for work:\n\n{}\n\n",
                     work.department,
                     task.id,
                     task.title,
@@ -808,9 +948,10 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
                 ));
             }
             if !files.is_empty() {
-                out.push_str(
+                out.push_str(say(
                     "К заказу приложены файлы, исполнитель получит их во входных данных:\n",
-                );
+                    "Files attached to the order; the doer gets them in the input data:\n",
+                ));
                 for file in files {
                     let name = file.rsplit('/').next().unwrap_or(file);
                     out.push_str(&format!("- {name}\n"));
@@ -818,15 +959,15 @@ fn prompt(home: &Home, tasks: &[TaskSnapshot], trigger: &Trigger) -> String {
                 out.push('\n');
             }
             out.push_str(
-                "Оформи заказ одной задачей create_task (можно с вопросами хозяину, если без них никак) \
+                say("Оформи заказ одной задачей create_task (можно с вопросами хозяину, если без них никак) \
                  в подходящий отдел, но не в отдел, который заказывает, и не выше по цепочке. \
                  Задача заказчика продолжится, когда заказ будет готов. Не ставь условий \
-                 «не начинать без ответов»: если хозяин оставит выбор отделу, отдел решает сам.\n",
+                 «не начинать без ответов»: если хозяин оставит выбор отделу, отдел решает сам.\n", "Turn the order into one create_task (with questions to the owner only if there is no other way) for a suitable department, but not the one that places the order and not one higher up the chain. The ordering task continues when the order is ready. Do not set conditions like “do not start without answers”: if the owner leaves the choice to the department, the department decides.\n"),
             );
         }
     }
     out.push('\n');
-    out.push_str(FORMAT);
+    out.push_str(say(FORMAT, templates_en::FORMAT));
     out
 }
 
@@ -928,19 +1069,27 @@ fn show_result(runs: &Runs, by: &AgentId, id: &str) -> Result<(), String> {
     let task = runs
         .hub()
         .task(id)
-        .ok_or_else(|| format!("задачи {id} нет"))?;
+        .ok_or_else(|| sayf!("задачи {id} нет", "there is no task {id}"))?;
     let work = task
         .work
         .as_ref()
-        .ok_or_else(|| format!("у {id} нет отдела"))?;
+        .ok_or_else(|| sayf!("у {id} нет отдела", "{id} has no department"))?;
     let text = result_text(&runs.home(), work);
     if text.is_empty() {
-        return Err(format!("у «{}» пока нет итога", task.title));
+        return Err(sayf!(
+            "у «{}» пока нет итога",
+            "“{}” has no result yet",
+            task.title
+        ));
     }
-    let subject: String = format!("{RESULT_SUBJECT}{id}: {}", task.title)
-        .chars()
-        .take(200)
-        .collect();
+    let subject: String = format!(
+        "{}{id}: {}",
+        say(RESULT_SUBJECT, RESULT_SUBJECT_EN),
+        task.title
+    )
+    .chars()
+    .take(200)
+    .collect();
     runs.hub()
         .send_mail(
             by.clone(),
@@ -958,10 +1107,11 @@ fn close_task(runs: &Runs, by: &AgentId, id: &str) -> Result<TaskSnapshot, Strin
         .hub()
         .task(id)
         .and_then(|task| task.work)
-        .ok_or_else(|| format!("задачи {id} нет"))?;
+        .ok_or_else(|| sayf!("задачи {id} нет", "there is no task {id}"))?;
     if work.state == WorkState::Running {
-        return Err(format!(
-            "задача {id} сейчас в работе, её можно остановить в карточке"
+        return Err(sayf!(
+            "задача {id} сейчас в работе, её можно остановить в карточке",
+            "task {id} is running; you can stop it on its card"
         ));
     }
     runs.hub()
@@ -1003,8 +1153,15 @@ fn parse_plan(text: &str) -> Result<Plan, String> {
         }
     }
     Err(match last_error {
-        Some(error) => format!("ответ оркестратора не разобран: {error}"),
-        None => "в ответе оркестратора нет JSON".into(),
+        Some(error) => sayf!(
+            "ответ оркестратора не разобран: {error}",
+            "the orchestrator's answer could not be parsed: {error}"
+        ),
+        None => say(
+            "в ответе оркестратора нет JSON",
+            "the orchestrator's answer has no JSON",
+        )
+        .into(),
     })
 }
 
@@ -1089,120 +1246,134 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
         )
     });
     let mut task_number = 0;
-    let mut create =
-        |task: NewTask, proposal: Option<DepartmentProposal>, report: &mut Vec<String>| {
-            task_number += 1;
-            let depends_on = task
-                .depends_on
-                .iter()
-                .map(|dep| keys.get(dep).cloned().unwrap_or_else(|| dep.clone()))
-                .collect();
-            let mut budget_usd = task.budget_usd;
-            let mut parent = None;
-            if let Some((id, forbidden, left)) = &order {
-                if forbidden.contains(&task.department) {
-                    report.push(format!(
-                        "⚠ «{}» не создана: заказ не может идти в отдел {} из своей цепочки",
-                        task.title, task.department
-                    ));
-                    return;
-                }
-                if *left <= 0.0 {
-                    report.push(format!(
-                        "⚠ «{}» не создана: у заказчика кончился бюджет",
-                        task.title
-                    ));
-                    return;
-                }
-                budget_usd = Some(budget_usd.map_or(*left, |b| b.min(*left)));
-                parent = Some(id.clone());
+    let mut create = |task: NewTask,
+                      proposal: Option<DepartmentProposal>,
+                      report: &mut Vec<String>| {
+        task_number += 1;
+        let depends_on = task
+            .depends_on
+            .iter()
+            .map(|dep| keys.get(dep).cloned().unwrap_or_else(|| dep.clone()))
+            .collect();
+        let mut budget_usd = task.budget_usd;
+        let mut parent = None;
+        if let Some((id, forbidden, left)) = &order {
+            if forbidden.contains(&task.department) {
+                report.push(sayf!(
+                    "⚠ «{}» не создана: заказ не может идти в отдел {} из своей цепочки",
+                    "⚠ “{}” was not created: an order cannot go to department {} in its own chain",
+                    task.title,
+                    task.department
+                ));
+                return;
             }
-            let questions = task
-                .questions
-                .iter()
-                .filter(|q| !q.trim().is_empty())
-                .map(|text| Question {
-                    text: text.trim().to_owned(),
-                    answer: None,
-                    from: FROM.into(),
-                })
-                .collect();
-            let repo = match task
-                .repo
-                .as_deref()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-            {
-                None => None,
-                Some(repo) => {
-                    let home = runs.home();
-                    let known = home
-                        .departments
-                        .get(&task.department)
-                        .and_then(|dept| crate::projectmem::find_repo(&dept.repos, repo));
-                    if known.is_none() {
-                        report.push(format!(
-                            "⚠ «{}»: репозитория {repo} нет у отдела {}, взят основной",
+            if *left <= 0.0 {
+                report.push(sayf!(
+                    "⚠ «{}» не создана: у заказчика кончился бюджет",
+                    "⚠ “{}” was not created: the ordering task is out of budget",
+                    task.title
+                ));
+                return;
+            }
+            budget_usd = Some(budget_usd.map_or(*left, |b| b.min(*left)));
+            parent = Some(id.clone());
+        }
+        let questions = task
+            .questions
+            .iter()
+            .filter(|q| !q.trim().is_empty())
+            .map(|text| Question {
+                text: text.trim().to_owned(),
+                answer: None,
+                from: FROM.into(),
+            })
+            .collect();
+        let repo = match task
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            None => None,
+            Some(repo) => {
+                let home = runs.home();
+                let known = home
+                    .departments
+                    .get(&task.department)
+                    .and_then(|dept| crate::projectmem::find_repo(&dept.repos, repo));
+                if known.is_none() {
+                    report.push(sayf!(
+                            "⚠ «{}»: репозитория {repo} нет у отдела {}, взят основной", "⚠ “{}”: repository {repo} does not belong to department {}, the main one is used",
                             task.title.trim(),
                             task.department
                         ));
-                    }
-                    known
                 }
-            };
-            let new = NewWork {
-                title: task.title.trim().to_owned(),
-                text: task.text,
-                department: task.department,
-                risk: task.risk,
-                depends_on,
-                budget_usd,
-                parent,
-                source: if source.starts_with("telegram:") {
-                    format!("{source}:{task_number}")
-                } else {
-                    source.clone()
-                },
-                questions,
-                proposal,
-                small: task.size.as_deref() == Some("small"),
-                attachments: attachments.clone(),
-            };
-            if new.title.is_empty() {
-                report.push("⚠ задача без названия пропущена".into());
-                return;
-            }
-            match runs.create(by.clone(), new) {
-                Ok(created) => {
-                    attached = true;
-                    if let Some(repo) = repo {
-                        let _ = runs.hub().update_work(by.clone(), &created.id, |_, work| {
-                            work.repo = Some(repo.to_string_lossy().into_owned());
-                            Ok(())
-                        });
-                    }
-                    let work = created.work.as_ref().expect("work task");
-                    report.push(format!(
-                        "• {} → {} ({}){}",
-                        created.title,
-                        work.department,
-                        created.id,
-                        if work.state == WorkState::Waiting {
-                            ", ждёт вас"
-                        } else {
-                            ""
-                        }
-                    ));
-                    if order.is_some() {
-                        ordered.push(created.id.clone());
-                    }
-                    if let Some(key) = task.key {
-                        keys.insert(key, created.id);
-                    }
-                }
-                Err(error) => report.push(format!("⚠ «{}» не создана: {error}", task.title)),
+                known
             }
         };
+        let new = NewWork {
+            title: task.title.trim().to_owned(),
+            text: task.text,
+            department: task.department,
+            risk: task.risk,
+            depends_on,
+            budget_usd,
+            parent,
+            source: if source.starts_with("telegram:") {
+                format!("{source}:{task_number}")
+            } else {
+                source.clone()
+            },
+            questions,
+            proposal,
+            small: task.size.as_deref() == Some("small"),
+            attachments: attachments.clone(),
+        };
+        if new.title.is_empty() {
+            report.push(
+                say(
+                    "⚠ задача без названия пропущена",
+                    "⚠ a task without a title was skipped",
+                )
+                .into(),
+            );
+            return;
+        }
+        match runs.create(by.clone(), new) {
+            Ok(created) => {
+                attached = true;
+                if let Some(repo) = repo {
+                    let _ = runs.hub().update_work(by.clone(), &created.id, |_, work| {
+                        work.repo = Some(repo.to_string_lossy().into_owned());
+                        Ok(())
+                    });
+                }
+                let work = created.work.as_ref().expect("work task");
+                report.push(format!(
+                    "• {} → {} ({}){}",
+                    created.title,
+                    work.department,
+                    created.id,
+                    if work.state == WorkState::Waiting {
+                        say(", ждёт вас", ", waiting for you")
+                    } else {
+                        ""
+                    }
+                ));
+                if order.is_some() {
+                    ordered.push(created.id.clone());
+                }
+                if let Some(key) = task.key {
+                    keys.insert(key, created.id);
+                }
+            }
+            Err(error) => report.push(sayf!(
+                "⚠ «{}» не создана: {error}",
+                "⚠ “{}” was not created: {error}",
+                task.title
+            )),
+        }
+    };
     for action in creates {
         match action {
             Action::CreateTask(task) => create(task, None, &mut report),
@@ -1215,10 +1386,16 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
                 tasks,
             } => {
                 if tasks.is_empty() {
-                    report.push(format!("⚠ отдел {id} предложен без задач, пропущен"));
+                    report.push(sayf!(
+                        "⚠ отдел {id} предложен без задач, пропущен",
+                        "⚠ department {id} was proposed without tasks, skipped"
+                    ));
                     continue;
                 }
-                report.push(format!("🏢 предлагаю отдел {id} — {title}: {description}"));
+                report.push(sayf!(
+                    "🏢 предлагаю отдел {id} — {title}: {description}",
+                    "🏢 I propose the department {id} — {title}: {description}"
+                ));
                 let proposal = DepartmentProposal {
                     id,
                     title,
@@ -1235,8 +1412,18 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
     }
     if let Some((parent, _, _)) = &order {
         if ordered.is_empty() {
-            fail_request(runs, parent, "оркестратор не оформил заказ");
-            report.push(format!("⚠ заказ задачи {parent} не оформлен"));
+            fail_request(
+                runs,
+                parent,
+                say(
+                    "оркестратор не оформил заказ",
+                    "the orchestrator did not place the order",
+                ),
+            );
+            report.push(sayf!(
+                "⚠ заказ задачи {parent} не оформлен",
+                "⚠ the order of task {parent} was not placed"
+            ));
         } else {
             let _ = runs.hub().update_work(by.clone(), parent, |_, work| {
                 work.depends_on.extend(ordered.iter().cloned());
@@ -1250,7 +1437,7 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
     }
     if !attachments.is_empty() && !attached && !matches!(trigger, Trigger::Review(_)) {
         report.push(
-            "📎 Задач из сообщения не вышло, файлы никуда не ушли: пришлите их с задачей".into(),
+            say("📎 Задач из сообщения не вышло, файлы никуда не ушли: пришлите их с задачей", "📎 The message produced no tasks, so the files went nowhere: send them together with a task").into(),
         );
     }
     let from_owner = matches!(trigger, Trigger::Owner(..));
@@ -1262,7 +1449,13 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
                 Action::ShowResult { .. } | Action::Answer { .. } | Action::CloseTask { .. }
             )
         {
-            report.push("⚠ это действие доступно только по сообщению хозяина".into());
+            report.push(
+                say(
+                    "⚠ это действие доступно только по сообщению хозяина",
+                    "⚠ this action is available only in reply to the owner's message",
+                )
+                .into(),
+            );
             continue;
         }
         let line = match action {
@@ -1272,15 +1465,15 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
             },
             Action::Answer { task, text } => runs
                 .answer(&task, &text)
-                .map(|t| format!("✍ передал ответ в «{}»", t.title)),
+                .map(|t| sayf!("✍ передал ответ в «{}»", "✍ passed your answer to “{}”", t.title)),
             Action::CloseTask { task } => {
-                close_task(runs, &by, &task).map(|t| format!("🗄 закрыл «{}»", t.title))
+                close_task(runs, &by, &task).map(|t| sayf!("🗄 закрыл «{}»", "🗄 closed “{}”", t.title))
             }
             Action::AskOwner { task, questions } => runs
                 .ask(by.clone(), &task, &questions)
-                .map(|t| format!("❓ вопросы по «{}»", t.title)),
+                .map(|t| sayf!("❓ вопросы по «{}»", "❓ questions about “{}”", t.title)),
             Action::Accept { task, note } => runs.accept(by.clone(), &task).map(|t| {
-                let mut line = format!("✅ принял «{}»", t.title);
+                let mut line = sayf!("✅ принял «{}»", "✅ accepted “{}”", t.title);
                 if !note.trim().is_empty() {
                     line.push_str(&format!(": {}", note.trim()));
                 }
@@ -1290,15 +1483,15 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
                 .return_task(by.clone(), &task, &reason)
                 .map(|t| match &t.work {
                     Some(work) if work.owner_review => {
-                        format!(
-                            "👀 «{}» второй раз не прошло, нужна ваша приёмка: {reason}",
+                        sayf!(
+                            "👀 «{}» второй раз не прошло, нужна ваша приёмка: {reason}", "👀 “{}” did not pass a second time, please review it yourself: {reason}",
                             t.title
                         )
                     }
-                    _ => format!("🔁 вернул «{}»: {reason}", t.title),
+                    _ => sayf!("🔁 вернул «{}»: {reason}", "🔁 returned “{}”: {reason}", t.title),
                 }),
             Action::SendToOwner { task, summary } => runs.to_owner(by.clone(), &task).map(|t| {
-                let mut line = format!("👀 «{}» ждёт вашей приёмки", t.title);
+                let mut line = sayf!("👀 «{}» ждёт вашей приёмки", "👀 “{}” is waiting for you to accept it", t.title);
                 if !summary.trim().is_empty() {
                     line.push_str(&format!(": {}", summary.trim()));
                 }
@@ -1306,8 +1499,8 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
             }),
             Action::ProposeRule { department, text } => {
                 runs.propose_rule(&department, &text).map(|p| {
-                    format!(
-                        "📜 предложил правило для {}: {}",
+                    sayf!(
+                        "📜 предложил правило для {}: {}", "📜 proposed a rule for {}: {}",
                         p.target,
                         short(text.trim(), 120)
                     )
@@ -1326,7 +1519,10 @@ fn apply(runs: &Runs, trigger: &Trigger, actions: Vec<Action>) -> Vec<String> {
             .is_some_and(|work| work.state == WorkState::Review && !work.owner_review)
         && runs.to_owner(by, id).is_ok()
     {
-        report.push(format!("👀 решения по {id} нет, отдаю вам"));
+        report.push(sayf!(
+            "👀 решения по {id} нет, отдаю вам",
+            "👀 no decision on {id}, handing it to you"
+        ));
     }
     report
 }

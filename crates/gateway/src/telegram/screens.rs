@@ -963,7 +963,7 @@ impl Bridge {
                 self.show(chat, existing, text, rows).await;
             }
             Err(error) => {
-                if error == TaskError::Invalid(crate::hub::TASK_SAVE_ERROR)
+                if error == TaskError::Invalid(crate::hub::task_save_error())
                     && self.update_key.is_some()
                 {
                     self.retry_update = true;

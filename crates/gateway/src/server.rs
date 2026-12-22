@@ -661,7 +661,7 @@ async fn get_projects(State(state): State<AppState>) -> Response {
         }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":"Не удалось прочитать проекты"})),
+            Json(json!({"error":crate::i18n::say("Не удалось прочитать проекты", "Could not read the projects")})),
         )
             .into_response(),
     }
@@ -687,12 +687,12 @@ async fn switch_project(
             .into_response(),
         Err(crate::projects::SwitchError::Busy) => (
             StatusCode::CONFLICT,
-            Json(json!({"error":"Сначала остановите работу агентов"})),
+            Json(json!({"error":crate::i18n::say("Сначала остановите работу агентов", "Stop the agents first")})),
         )
             .into_response(),
         Err(crate::projects::SwitchError::Unavailable) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":"Не удалось сменить проект"})),
+            Json(json!({"error":crate::i18n::say("Не удалось сменить проект", "Could not switch the project")})),
         )
             .into_response(),
     }
@@ -1144,8 +1144,9 @@ async fn run_session(
     if let Some(notifier) = &notifier {
         crate::diag::diag(
             "INFO",
-            &format!(
+            &crate::i18n::sayf!(
                 "уведомления наружу: {}",
+                "outbound notifications: {}",
                 notifier
                     .info()
                     .iter()
@@ -1164,8 +1165,9 @@ async fn run_session(
             let ledger = crate::ledger::Ledger::open(&state_dir.join("ledger.jsonl"));
             crate::diag::diag(
                 "INFO",
-                &format!(
+                &crate::i18n::sayf!(
                     "отделы: {}",
+                    "departments: {}",
                     home.departments
                         .keys()
                         .cloned()
@@ -1227,7 +1229,10 @@ async fn run_session(
     if first {
         println!("agentsflow: http://127.0.0.1:{port}/?token={token}");
     }
-    crate::diag::diag("INFO", &format!("проект: {}", options.cwd.display()));
+    crate::diag::diag(
+        "INFO",
+        &crate::i18n::sayf!("проект: {}", "project: {}", options.cwd.display()),
+    );
     crate::diag::diag("INFO", &crate::team::format_compact(&runtime.team));
     let telegram_task = options.telegram.clone().map(|config| {
         tokio::task::spawn_local(crate::telegram::run(
@@ -1249,7 +1254,7 @@ async fn run_session(
     let (end_tx, end_rx) = tokio::sync::oneshot::channel();
     let result = axum::serve(listener, app(state))
         .with_graceful_shutdown(async move {
-            let switch_to = tokio::select! { result = tokio::signal::ctrl_c() => { match result { Ok(()) => crate::diag::diag("INFO", "остановка по сигналу"), Err(error) => crate::server_diag!("signal: {error}") } None }, path = switch_rx.recv() => path };
+            let switch_to = tokio::select! { result = tokio::signal::ctrl_c() => { match result { Ok(()) => crate::diag::diag("INFO", crate::i18n::say("остановка по сигналу", "stopping on a signal")), Err(error) => crate::server_diag!("signal: {error}") } None }, path = switch_rx.recv() => path };
             let _ = shutdown_tx.send(true);
             let _ = end_tx.send(switch_to);
         })
@@ -1269,7 +1274,10 @@ async fn run_session(
     if let Some(notifier) = notifier {
         notifier.shutdown().await;
     }
-    crate::diag::diag("INFO", "сервер остановлен");
+    crate::diag::diag(
+        "INFO",
+        crate::i18n::say("сервер остановлен", "the server stopped"),
+    );
     crate::diag::close();
     result?;
     Ok(end_rx.await.unwrap_or(None))

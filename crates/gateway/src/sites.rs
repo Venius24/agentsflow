@@ -6,6 +6,7 @@
 //! through its browser tools.
 
 use crate::cdp::{Browser, Page, find_chrome};
+use crate::i18n::{say, sayf};
 use agentsflow_adapters::ExtraMcp;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -93,16 +94,37 @@ impl Sites {
                 .span()
                 .map(|span| text[..span.start.min(text.len())].lines().count().max(1));
             match line {
-                Some(line) => anyhow::anyhow!("{FILE}: ошибка в строке {line}"),
-                None => anyhow::anyhow!("{FILE}: ошибка в файле"),
+                Some(line) => anyhow::anyhow!(
+                    "{}",
+                    sayf!(
+                        "{FILE}: ошибка в строке {line}",
+                        "{FILE}: error in line {line}"
+                    )
+                ),
+                None => anyhow::anyhow!(
+                    "{}",
+                    sayf!("{FILE}: ошибка в файле", "{FILE}: error in the file")
+                ),
             }
         })?;
         for (name, site) in &sites.site {
             if !site.url.starts_with("https://") && !site.url.starts_with("http://") {
-                bail!("{FILE}: у сайта {name} адрес должен начинаться с https://");
+                bail!(
+                    "{}",
+                    sayf!(
+                        "{FILE}: у сайта {name} адрес должен начинаться с https://",
+                        "{FILE}: the address of site {name} must start with https://"
+                    )
+                );
             }
             if site.login_url.trim().is_empty() {
-                bail!("{FILE}: у сайта {name} не заполнен login_url");
+                bail!(
+                    "{}",
+                    sayf!(
+                        "{FILE}: у сайта {name} не заполнен login_url",
+                        "{FILE}: site {name} has no login_url"
+                    )
+                );
             }
         }
         Ok(sites)
@@ -110,8 +132,9 @@ impl Sites {
 
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| {
-            format!(
+            sayf!(
                 "нет файла {}: хозяин ещё не записал логины и пароли",
+                "there is no file {}: the owner has not written the logins and passwords yet",
                 path.display()
             )
         })?;
@@ -162,19 +185,22 @@ pub fn problems(home: &Path, department: &str, names: &[String]) -> Vec<String> 
     let mut out = Vec::new();
     for name in names {
         match sites.site.get(name) {
-            None => out.push(format!(
+            None => out.push(sayf!(
                 "{department}: сайта {name} нет в {}",
+                "{department}: site {name} is not in {}",
                 path.display()
             )),
-            Some(site) if !site.filled() => out.push(format!(
-                "{department}: у сайта {name} не заполнены login и password"
+            Some(site) if !site.filled() => out.push(sayf!(
+                "{department}: у сайта {name} не заполнены login и password",
+                "{department}: site {name} has no login and password"
             )),
             Some(_) => {}
         }
     }
     if find_chrome(sites.chrome.as_deref()).is_none() {
-        out.push(format!(
-            "{department}: Chrome не найден, укажи chrome в {FILE}"
+        out.push(sayf!(
+            "{department}: Chrome не найден, укажи chrome в {FILE}",
+            "{department}: Chrome was not found, set chrome in {FILE}"
         ));
     }
     out
@@ -260,32 +286,41 @@ impl Outcome {
 
     fn message(self, name: &str) -> String {
         match self {
-            Self::LoggedIn => format!(
-                "Вход на {name} выполнен. Дальше работай в этом же браузере через инструменты browser."
+            Self::LoggedIn => sayf!(
+                "Вход на {name} выполнен. Дальше работай в этом же браузере через инструменты browser.",
+                "Signed in to {name}. Continue in the same browser with the browser tools."
             ),
-            Self::CodeRequired => format!(
-                "{name} просит код подтверждения. Посмотри на странице через browser, куда он отправлен (почта, SMS, приложение), попроси его у хозяина через questions.md и закончи работу; браузер подождёт. Потом вызови site_login с этим кодом."
+            Self::CodeRequired => sayf!(
+                "{name} просит код подтверждения. Посмотри на странице через browser, куда он отправлен (почта, SMS, приложение), попроси его у хозяина через questions.md и закончи работу; браузер подождёт. Потом вызови site_login с этим кодом.",
+                "{name} asks for a confirmation code. Look at the page through browser to see where it was sent (mail, SMS, app), ask the owner for it through questions.md and finish; the browser will wait. Then call site_login with that code."
             ),
-            Self::WrongCode => format!(
-                "{name} не принял код. Вход на паузе на 30 минут, чтобы не заблокировать учётную запись: не проси новый код и не входи снова. Сообщи хозяину об этом в result.md и закончи работу."
+            Self::WrongCode => sayf!(
+                "{name} не принял код. Вход на паузе на 30 минут, чтобы не заблокировать учётную запись: не проси новый код и не входи снова. Сообщи хозяину об этом в result.md и закончи работу.",
+                "{name} did not accept the code. Sign-in is paused for 30 minutes so that the account is not locked: do not request a new code and do not sign in again. Tell the owner about it in result.md and finish."
             ),
-            Self::WrongCredentials => format!(
-                "{name} не принял логин или пароль. Вход на паузе на 30 минут, чтобы не заблокировать учётную запись: не входи снова. Сообщи хозяину об этом в result.md и закончи работу."
+            Self::WrongCredentials => sayf!(
+                "{name} не принял логин или пароль. Вход на паузе на 30 минут, чтобы не заблокировать учётную запись: не входи снова. Сообщи хозяину об этом в result.md и закончи работу.",
+                "{name} did not accept the login or password. Sign-in is paused for 30 minutes so that the account is not locked: do not sign in again. Tell the owner about it in result.md and finish."
             ),
-            Self::NoReaction => format!(
-                "{name} никак не ответил на отправку формы и не показал ошибки. Это не отказ сайта: возможно, инструмент не справился с формой. Не проси новый код и не входи снова. Сообщи хозяину об этом в result.md и закончи работу."
+            Self::NoReaction => sayf!(
+                "{name} никак не ответил на отправку формы и не показал ошибки. Это не отказ сайта: возможно, инструмент не справился с формой. Не проси новый код и не входи снова. Сообщи хозяину об этом в result.md и закончи работу.",
+                "{name} did not react to the submitted form and showed no error. This is not a refusal by the site: the tool may have failed to handle the form. Do not request a new code and do not sign in again. Tell the owner about it in result.md and finish."
             ),
-            Self::CodeExpired => format!(
-                "{name}: срок действия кода истёк, он дошёл слишком поздно. Новый код сайт пока не даёт отправить. Попроси хозяина через questions.md написать, когда он будет готов сразу ответить, и закончи работу. Это не отказ сайта и не ошибка хозяина."
+            Self::CodeExpired => sayf!(
+                "{name}: срок действия кода истёк, он дошёл слишком поздно. Новый код сайт пока не даёт отправить. Попроси хозяина через questions.md написать, когда он будет готов сразу ответить, и закончи работу. Это не отказ сайта и не ошибка хозяина.",
+                "{name}: the code expired, it arrived too late. The site does not allow a new code yet. Ask the owner through questions.md to write when they are ready to answer at once, and finish. This is neither a refusal by the site nor the owner's mistake."
             ),
-            Self::CodeResent => format!(
-                "{name}: срок действия кода истёк, он дошёл слишком поздно, поэтому сайт уже отправил новый код. Это не ошибка хозяина. Попроси новый код через questions.md, напиши, что отвечать надо сразу, потому что код живёт всего несколько минут, и закончи работу; браузер подождёт. Потом вызови site_login с этим кодом."
+            Self::CodeResent => sayf!(
+                "{name}: срок действия кода истёк, он дошёл слишком поздно, поэтому сайт уже отправил новый код. Это не ошибка хозяина. Попроси новый код через questions.md, напиши, что отвечать надо сразу, потому что код живёт всего несколько минут, и закончи работу; браузер подождёт. Потом вызови site_login с этим кодом.",
+                "{name}: the code expired, it arrived too late, so the site has already sent a new one. This is not the owner's mistake. Ask for the new code through questions.md, say that the answer is needed at once because a code lives only a few minutes, and finish; the browser will wait. Then call site_login with that code."
             ),
-            Self::Captcha => format!(
-                "{name} показывает капчу. Обходить её нельзя: сообщи хозяину через questions.md и закончи работу."
+            Self::Captcha => sayf!(
+                "{name} показывает капчу. Обходить её нельзя: сообщи хозяину через questions.md и закончи работу.",
+                "{name} shows a captcha. It must not be bypassed: tell the owner through questions.md and finish."
             ),
-            Self::NoForm => format!(
-                "Не нашёл форму входа на {name}. Сообщи хозяину через questions.md: нужно поправить настройки сайта в {FILE}."
+            Self::NoForm => sayf!(
+                "Не нашёл форму входа на {name}. Сообщи хозяину через questions.md: нужно поправить настройки сайта в {FILE}.",
+                "No sign-in form was found on {name}. Tell the owner through questions.md: the site settings in {FILE} need fixing."
             ),
         }
     }
@@ -704,20 +739,24 @@ impl Server {
 
     async fn browser(&self) -> Result<Browser> {
         let sites = self.sites()?;
-        let chrome = find_chrome(sites.chrome.as_deref())
-            .with_context(|| format!("Chrome не найден, укажи chrome в {FILE}"))?;
+        let chrome = find_chrome(sites.chrome.as_deref()).with_context(|| {
+            sayf!(
+                "Chrome не найден, укажи chrome в {FILE}",
+                "Chrome was not found, set chrome in {FILE}"
+            )
+        })?;
         Browser::start(&chrome, &self.profile, self.port, !sites.show_browser).await
     }
 
     fn tools(&self) -> Value {
         json!([{
             "name": "site_login",
-            "description": "Войти на сайт под учётной записью отдела. Логин и пароль подставляет сам инструмент, ты их не видишь и знать не должен. Вызывай первым делом, а потом работай в браузере инструментами browser.",
+            "description": say("Войти на сайт под учётной записью отдела. Логин и пароль подставляет сам инструмент, ты их не видишь и знать не должен. Вызывай первым делом, а потом работай в браузере инструментами browser.", "Sign in to a site with the department's account. The tool fills in the login and password itself; you do not see them and must not know them. Call it first, then work in the browser with the browser tools."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "site": {"type": "string", "enum": self.allowed},
-                    "code": {"type": "string", "description": "Код подтверждения от хозяина, если сайт его просил."}
+                    "code": {"type": "string", "description": say("Код подтверждения от хозяина, если сайт его просил.", "The confirmation code from the owner, if the site asked for one.")}
                 },
                 "required": ["site"]
             }
@@ -730,7 +769,13 @@ impl Server {
             .and_then(Value::as_str)
             .context("missing site")?;
         if !self.allowed.iter().any(|allowed| allowed == name) {
-            bail!("сайт {name} закрыт для этого отдела");
+            bail!(
+                "{}",
+                sayf!(
+                    "сайт {name} закрыт для этого отдела",
+                    "site {name} is closed to this department"
+                )
+            );
         }
         let code = args
             .get("code")
@@ -738,17 +783,29 @@ impl Server {
             .map(str::trim)
             .filter(|code| !code.is_empty());
         let sites = self.sites()?;
-        let site = sites
-            .site
-            .get(name)
-            .with_context(|| format!("сайта {name} нет в {FILE}: его должен добавить хозяин"))?;
+        let site = sites.site.get(name).with_context(|| {
+            sayf!(
+                "сайта {name} нет в {FILE}: его должен добавить хозяин",
+                "site {name} is not in {FILE}: the owner has to add it"
+            )
+        })?;
         if !site.filled() {
-            bail!("у сайта {name} не заполнены логин и пароль: сообщи хозяину через questions.md");
+            bail!(
+                "{}",
+                sayf!(
+                    "у сайта {name} не заполнены логин и пароль: сообщи хозяину через questions.md",
+                    "site {name} has no login and password: tell the owner through questions.md"
+                )
+            );
         }
         let pause = self.profile.join(format!("paused-{name}"));
         if is_paused(&pause, &self.sites_file) {
             bail!(
-                "вход на {name} на паузе после отказа сайта, чтобы не заблокировать учётную запись: не входи снова. Сообщи хозяину об этом в result.md и закончи работу."
+                "{}",
+                sayf!(
+                    "вход на {name} на паузе после отказа сайта, чтобы не заблокировать учётную запись: не входи снова. Сообщи хозяину об этом в result.md и закончи работу.",
+                    "sign-in to {name} is paused after a refusal by the site so that the account is not locked: do not sign in again. Tell the owner about it in result.md and finish."
+                )
             );
         }
         let mut browser = self.browser().await?;

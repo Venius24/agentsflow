@@ -1,6 +1,7 @@
 //! `agentsflow doctor`: проверка окружения и, по желанию, живой прогон обоих агентов.
 //! Живой прогон ловит смену формата вывода Claude или Codex, которую тесты без настоящих CLI не видят.
 
+use crate::i18n::{say, sayf};
 use agentsflow_adapters::{
     Agent,
     acp::{AcpOptions, AcpSession},
@@ -89,8 +90,24 @@ impl Line {
     }
 }
 
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+/// The file names a command may have, in the order to try them. On Windows npm
+/// puts a shell script without an extension next to `name.cmd`: it cannot be
+/// started, so names with an extension go first.
+fn command_names(name: &str, windows: bool) -> Vec<String> {
+    if windows {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            name.to_owned(),
+        ]
+    } else {
+        vec![name.to_owned()]
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let names = command_names(name, cfg!(windows));
     std::env::split_paths(&path)
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| candidate.is_file())
@@ -102,7 +119,11 @@ fn version(bin: &std::path::Path) -> Result<String, String> {
         .output()
         .map_err(|error| error.to_string())?;
     if !output.status.success() {
-        return Err(format!("код выхода {:?}", output.status.code()));
+        return Err(sayf!(
+            "код выхода {:?}",
+            "exit code {:?}",
+            output.status.code()
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -114,15 +135,22 @@ fn version(bin: &std::path::Path) -> Result<String, String> {
 
 fn tool_line(label: &str, bin: Option<PathBuf>, hint: &str) -> (Line, Option<PathBuf>) {
     match bin {
-        None => (Line::Fail(format!("{label}: не найден. {hint}")), None),
+        None => (
+            Line::Fail(sayf!(
+                "{label}: не найден. {hint}",
+                "{label}: not found. {hint}"
+            )),
+            None,
+        ),
         Some(bin) => match version(&bin) {
             Ok(text) => (
                 Line::Ok(format!("{label}: {text} ({})", bin.display())),
                 Some(bin),
             ),
             Err(error) => (
-                Line::Fail(format!(
+                Line::Fail(sayf!(
                     "{label}: {} не запускается: {error}",
+                    "{label}: {} does not start: {error}",
                     bin.display()
                 )),
                 None,
@@ -142,7 +170,10 @@ async fn live_turn<A: Agent>(label: &str, mut agent: A) -> Line {
                     Event::Message { delta: false, .. } => said = true,
                     Event::Usage { .. } => usage = true,
                     Event::PermissionRequest { id, .. } => agent.respond(&id, false).await?,
-                    Event::Error { message } => anyhow::bail!("ошибка агента: {message}"),
+                    Event::Error { message } => anyhow::bail!(
+                        "{}",
+                        sayf!("ошибка агента: {message}", "agent error: {message}")
+                    ),
                     Event::Done { .. } => return Ok::<_, anyhow::Error>((said, usage)),
                     _ => {}
                 }
@@ -153,18 +184,21 @@ async fn live_turn<A: Agent>(label: &str, mut agent: A) -> Line {
     let _ = agent.shutdown().await;
     let seconds = started.elapsed().as_secs_f32();
     match result {
-        Err(_) => Line::Fail(format!(
+        Err(_) => Line::Fail(sayf!(
             "{label}: нет ответа за {} с",
+            "{label}: no answer in {} s",
             LIVE_TIMEOUT.as_secs()
         )),
         Ok(Err(error)) => Line::Fail(format!("{label}: {error:#}")),
-        Ok(Ok((false, _))) => Line::Fail(format!(
-            "{label}: ход закончился без ответа, возможно изменился формат вывода"
+        Ok(Ok((false, _))) => Line::Fail(sayf!(
+            "{label}: ход закончился без ответа, возможно изменился формат вывода",
+            "{label}: the turn ended without an answer, the output format may have changed"
         )),
-        Ok(Ok((true, usage))) => Line::Ok(format!(
+        Ok(Ok((true, usage))) => Line::Ok(sayf!(
             "{label}: живой ход прошёл за {seconds:.1} с{}",
+            "{label}: live turn passed in {seconds:.1} s{}",
             if usage {
-                ", расход токенов получен"
+                say(", расход токенов получен", ", token usage received")
             } else {
                 ""
             }
@@ -280,27 +314,34 @@ async fn notify_lines(
         let target = match config.resolve() {
             Ok(target) => target,
             Err(error) => {
-                lines.push(Line::Fail(format!("уведомления #{}: {error:#}", index + 1)));
+                lines.push(Line::Fail(sayf!(
+                    "уведомления #{}: {error:#}",
+                    "notifications #{}: {error:#}",
+                    index + 1
+                )));
                 continue;
             }
         };
-        let what = format!(
+        let what = sayf!(
             "{} (формат {}, события {})",
+            "{} (format {}, events {})",
             target.host,
             config.format,
             config.events.join(",")
         );
         if !live {
-            lines.push(Line::Info(format!(
-                "уведомления: {what}; тестовое сообщение: doctor --live"
+            lines.push(Line::Info(sayf!(
+                "уведомления: {what}; тестовое сообщение: doctor --live",
+                "notifications: {what}; to send a test message: doctor --live"
             )));
             continue;
         }
         let client = match crate::notify::client(policy) {
             Ok(client) => client,
             Err(error) => {
-                lines.push(Line::Fail(format!(
+                lines.push(Line::Fail(sayf!(
                     "уведомления: {}: {error:#}",
+                    "notifications: {}: {error:#}",
                     target.host
                 )));
                 continue;
@@ -309,10 +350,14 @@ async fn notify_lines(
         let test = crate::notify::Notification::test(lang);
         lines.push(
             match crate::notify::deliver(&client, &target, &config.format, &test, policy).await {
-                Ok(code) => Line::Ok(format!("уведомления: {what}: доставлено (HTTP {code})")),
-                Err(failure) => {
-                    Line::Fail(format!("уведомления: {what}: не доставлено ({failure})"))
-                }
+                Ok(code) => Line::Ok(sayf!(
+                    "уведомления: {what}: доставлено (HTTP {code})",
+                    "notifications: {what}: delivered (HTTP {code})"
+                )),
+                Err(failure) => Line::Fail(sayf!(
+                    "уведомления: {what}: не доставлено ({failure})",
+                    "notifications: {what}: not delivered ({failure})"
+                )),
             },
         );
     }
@@ -339,26 +384,35 @@ pub async fn run(options: Options) -> bool {
         .unwrap_or_default();
     let (git, _) = tool_line(
         "git",
-        find_on_path(&["git", "git.exe"]),
-        "Нужен для работы агентов с кодом.",
+        find_on_path("git"),
+        say(
+            "Нужен для работы агентов с кодом.",
+            "Agents need it to work with code.",
+        ),
     );
     lines.push(git);
     let (claude, claude_bin) = tool_line(
         "claude",
-        find_on_path(&["claude", "claude.exe", "claude.cmd"]),
-        "Установите Claude Code и войдите в аккаунт.",
+        find_on_path("claude"),
+        say(
+            "Установите Claude Code и войдите в аккаунт.",
+            "Install Claude Code and sign in.",
+        ),
     );
     lines.push(claude);
     let codex_path = agentsflow_adapters::codex::find_binary(options.codex_bin.clone());
     let codex_found = if codex_path.is_absolute() || codex_path.components().count() > 1 {
         Some(codex_path)
     } else {
-        find_on_path(&["codex", "codex.exe", "codex.cmd"])
+        find_on_path("codex")
     };
     let (codex, codex_bin) = tool_line(
         "codex",
         codex_found,
-        "Установите Codex или укажите --codex-bin ПУТЬ либо переменную CODEX_BIN.",
+        say(
+            "Установите Codex или укажите --codex-bin ПУТЬ либо переменную CODEX_BIN.",
+            "Install Codex, or give its path with --codex-bin PATH or the CODEX_BIN variable.",
+        ),
     );
     lines.push(codex);
     let configured_team = crate::team::Team::load("team.toml").ok();
@@ -375,13 +429,7 @@ pub async fn run(options: Options) -> bool {
     let acp_tools = [("gemini", "--acp"), ("opencode", "acp")];
     let mut found_acp = Vec::new();
     for (name, arg) in acp_tools {
-        let names = [
-            name.to_owned(),
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-        ];
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        if let Some(bin) = find_on_path(&names) {
+        if let Some(bin) = find_on_path(name) {
             let (line, found) = tool_line(name, Some(bin), "");
             lines.push(line);
             if let Some(bin) = found {
@@ -409,17 +457,18 @@ pub async fn run(options: Options) -> bool {
         }
     }
     let telegram = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    lines.push(Line::Info(format!(
+    lines.push(Line::Info(sayf!(
         "Telegram: токен {}, список пользователей {} (значения не показываются)",
+        "Telegram: token {}, user list {} (values are not shown)",
         if telegram("AGENTSFLOW_TELEGRAM_TOKEN") {
-            "задан"
+            say("задан", "set")
         } else {
-            "не задан"
+            say("не задан", "not set")
         },
         if telegram("AGENTSFLOW_TELEGRAM_USERS") {
-            "задан"
+            say("задан", "set")
         } else {
-            "не задан"
+            say("не задан", "not set")
         },
     )));
     let mut webhooks = home
@@ -430,7 +479,11 @@ pub async fn run(options: Options) -> bool {
     lines.extend(notify_lines(&webhooks, options.live, crate::notify::Policy::ONCE).await);
     if options.live {
         println!(
-            "Живой прогон: каждый агент получает одну короткую задачу, это тратит немного токенов."
+            "{}",
+            sayf!(
+                "Живой прогон: каждый агент получает одну короткую задачу, это тратит немного токенов.",
+                "Live check: each agent gets one short task, this spends a few tokens."
+            )
         );
         let dir = std::env::temp_dir();
         if claude_bin.is_some() {
@@ -446,9 +499,12 @@ pub async fn run(options: Options) -> bool {
             })
             .await
             {
-                Ok(session) => lines.push(live_turn("claude (живой ход)", session).await),
-                Err(error) => lines.push(Line::Fail(format!(
-                    "claude: не удалось начать сессию: {error:#}"
+                Ok(session) => lines.push(
+                    live_turn(say("claude (живой ход)", "claude (live turn)"), session).await,
+                ),
+                Err(error) => lines.push(Line::Fail(sayf!(
+                    "claude: не удалось начать сессию: {error:#}",
+                    "claude: could not start a session: {error:#}"
                 ))),
             }
         }
@@ -461,9 +517,11 @@ pub async fn run(options: Options) -> bool {
             })
             .await
             {
-                Ok(session) => lines.push(live_turn("codex (живой ход)", session).await),
-                Err(error) => lines.push(Line::Fail(format!(
-                    "codex: не удалось начать сессию: {error:#}"
+                Ok(session) => lines
+                    .push(live_turn(say("codex (живой ход)", "codex (live turn)"), session).await),
+                Err(error) => lines.push(Line::Fail(sayf!(
+                    "codex: не удалось начать сессию: {error:#}",
+                    "codex: could not start a session: {error:#}"
                 ))),
             }
         }
@@ -483,7 +541,11 @@ pub async fn run(options: Options) -> bool {
         }
     } else {
         lines.push(Line::Info(
-            "Живой прогон агентов: agentsflow doctor --live".into(),
+            say(
+                "Живой прогон агентов: agentsflow doctor --live",
+                "To check the agents live: agentsflow doctor --live",
+            )
+            .into(),
         ));
     }
     for line in &lines {
@@ -495,6 +557,15 @@ pub async fn run(options: Options) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_prefers_names_that_can_be_started() {
+        assert_eq!(
+            command_names("gemini", true),
+            ["gemini.exe", "gemini.cmd", "gemini"]
+        );
+        assert_eq!(command_names("gemini", false), ["gemini"]);
+    }
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| item.to_string()).collect()

@@ -11,6 +11,7 @@
 //! - A permission request waiting for the owner is not silence of the agent.
 //! - Silence is reported once; the next event re-arms it.
 
+use crate::i18n::{say, sayf};
 use agentsflow_events::{Envelope, Event, Role};
 use std::collections::{HashMap, HashSet};
 
@@ -54,7 +55,7 @@ impl Tracker {
     pub fn new(now_ms: u64) -> Self {
         Self {
             last_ms: now_ms,
-            last: "запуск начался".into(),
+            last: say("запуск начался", "the run started").into(),
             ..Self::default()
         }
     }
@@ -64,7 +65,7 @@ impl Tracker {
         self.step = Some(step.to_owned());
         self.external = false;
         self.last_ms = self.last_ms.max(now_ms);
-        self.last = format!("начало шага {step}");
+        self.last = sayf!("начало шага {step}", "start of step {step}");
         self.reported = false;
     }
 
@@ -84,16 +85,19 @@ impl Tracker {
                 if crate::guard::external_effect(name, input) {
                     self.external = true;
                 }
-                self.last = format!("инструмент {name}");
+                self.last = sayf!("инструмент {name}", "tool {name}");
             }
             Event::ToolResult { id, .. } => {
                 self.open_tools.remove(id);
-                self.last = "результат инструмента".into();
+                self.last = say("результат инструмента", "tool result").into();
             }
             Event::PermissionRequest { id, tool, .. } => {
                 self.pending
                     .insert(id.clone(), envelope.agent.as_str().to_owned());
-                self.last = format!("запрос разрешения на {tool}");
+                self.last = sayf!(
+                    "запрос разрешения на {tool}",
+                    "permission request for {tool}"
+                );
             }
             Event::PermissionResolved { id, .. } => {
                 self.pending.remove(id);
@@ -104,13 +108,13 @@ impl Tracker {
                 let agent = envelope.agent.as_str();
                 self.open_tools.retain(|_, owner| owner != agent);
                 self.pending.retain(|_, owner| owner != agent);
-                self.last = "ход завершён".into();
+                self.last = say("ход завершён", "turn finished").into();
             }
-            Event::Thinking { .. } => self.last = "размышление".into(),
+            Event::Thinking { .. } => self.last = say("размышление", "thinking").into(),
             Event::Message {
                 role: Role::Assistant,
                 ..
-            } => self.last = "сообщение агента".into(),
+            } => self.last = say("сообщение агента", "agent message").into(),
             _ => {}
         }
     }
@@ -159,7 +163,7 @@ impl Tracker {
         }
         self.open_tools.clear();
         self.last_ms = now_ms;
-        self.last = "шаг перезапущен".into();
+        self.last = say("шаг перезапущен", "step restarted").into();
         self.reported = false;
     }
 
@@ -186,7 +190,11 @@ impl Tracker {
         self.external = external;
         self.restarted.insert(step.to_owned());
         self.last_ms = now_ms;
-        self.last = "прерван перезапуском сервера".into();
+        self.last = say(
+            "прерван перезапуском сервера",
+            "cut off by a server restart",
+        )
+        .into();
         self.reported = true;
     }
 }

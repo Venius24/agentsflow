@@ -476,6 +476,20 @@ fn stuck_reasons_are_retold_and_never_quoted() {
         ("превышен бюджет задачи $3.00", Kind::Stuck),
         ("кончился месячный лимит отдела", Kind::Stuck),
         ("сервер перезапущен", Kind::Stuck),
+        (
+            "the review did not pass within the allowed rounds",
+            Kind::Stuck,
+        ),
+        ("the workflow ran out of steps", Kind::Stuck),
+        ("time ran out (30 min)", Kind::Stuck),
+        ("task budget of $3.00 exceeded", Kind::Stuck),
+        ("the department's monthly limit is used up", Kind::Stuck),
+        ("the server restarted", Kind::Stuck),
+        ("dependency t1 was cancelled", Kind::Stuck),
+        (
+            "order for another department refused: the orchestrator is not running",
+            Kind::Stuck,
+        ),
     ] {
         let out = stuck(&format!("s-{reason}"), reason);
         assert_eq!(kinds(&out), [kind], "{reason}");
@@ -488,6 +502,15 @@ fn stuck_reasons_are_retold_and_never_quoted() {
     // The owner's own stop is not news.
     assert!(stuck("o", "остановлено хозяином").is_empty());
     assert!(stuck("s", "сервер остановлен").is_empty());
+    assert!(stuck("o-en", "stopped by the owner").is_empty());
+    assert!(stuck("s-en", "the server stopped").is_empty());
+    assert!(
+        stuck(
+            "m-en",
+            "silent for 5 min at step do (last: rm -rf /secret), stopped by you"
+        )
+        .is_empty()
+    );
     // So is the stop chosen on the card of a silent run; what the agent last did stays home.
     assert!(
         stuck(
@@ -528,6 +551,14 @@ fn gateway_notices_and_letters() {
         "лимит отдела исчерпан",
         "Отдел «Dev team» потратил $10.00 из $10.00 за 2026-11.",
     ));
+    assert!(out[0].title.contains("reached"));
+    let out = m.handle(&mail(
+        "agentsflow",
+        "department limit used up",
+        "Department “Dev team” spent $10.00 of $10.00 in 2026-11.",
+    ));
+    assert_eq!(kinds(&out), [Kind::SpendWarning]);
+    assert_eq!(out[0].spend_usd, Some(10.00));
     assert!(out[0].title.contains("reached"));
     // Other notices carry agent words (what a silent agent last did): the card reports them.
     assert!(

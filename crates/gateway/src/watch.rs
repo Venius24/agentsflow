@@ -8,6 +8,7 @@
 //! It shares nothing with the gateway but the bot token and the owner ids
 //! from the environment, so a hang of the gateway cannot take it down.
 
+use crate::i18n::{say, sayf};
 use anyhow::{Context, Result, bail};
 use std::{collections::VecDeque, time::Duration};
 
@@ -135,12 +136,21 @@ pub fn end_gateway(port: u16) -> Result<u32> {
     let out = std::process::Command::new(list)
         .args(list_args)
         .output()
-        .with_context(|| format!("{list} не запустился"))?;
+        .with_context(|| sayf!("{list} не запустился", "{list} did not start"))?;
     let pid = listening_pid(&String::from_utf8_lossy(&out.stdout), port).with_context(|| {
-        format!("порт {port} никто не слушает: процесса нет, перезапуск не нужен")
+        sayf!(
+            "порт {port} никто не слушает: процесса нет, перезапуск не нужен",
+            "nobody listens on port {port}: there is no process, no restart is needed"
+        )
     })?;
     if !is_agentsflow(pid)? {
-        bail!("порт {port} слушает не agentsflow (pid {pid}), не трогаю");
+        bail!(
+            "{}",
+            sayf!(
+                "порт {port} слушает не agentsflow (pid {pid}), не трогаю",
+                "port {port} is held by something other than agentsflow (pid {pid}), leaving it alone"
+            )
+        );
     }
     let status = if cfg!(windows) {
         std::process::Command::new("taskkill")
@@ -151,11 +161,18 @@ pub fn end_gateway(port: u16) -> Result<u32> {
             .args(["-9", &pid.to_string()])
             .output()
     }
-    .context("не удалось завершить процесс")?;
+    .context(say(
+        "не удалось завершить процесс",
+        "could not end the process",
+    ))?;
     if !status.status.success() {
         bail!(
-            "процесс {pid} не завершился: {}",
-            String::from_utf8_lossy(&status.stderr).trim()
+            "{}",
+            sayf!(
+                "процесс {pid} не завершился: {}",
+                "process {pid} did not end: {}",
+                String::from_utf8_lossy(&status.stderr).trim()
+            )
         );
     }
     Ok(pid)
@@ -166,7 +183,7 @@ fn is_agentsflow(pid: u32) -> Result<bool> {
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output()
-            .context("tasklist не запустился")?;
+            .context(say("tasklist не запустился", "tasklist did not start"))?;
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()
             .any(image_is_agentsflow))
@@ -218,13 +235,24 @@ async fn send_one(client: &reqwest::Client, api: &str, token: &str, user: i64, t
         Ok(response) if response.status().is_success() => true,
         Ok(response) => {
             eprintln!(
-                "[watch] Telegram не принял сообщение: {}",
-                response.status()
+                "{}",
+                sayf!(
+                    "[watch] Telegram не принял сообщение: {}",
+                    "[watch] Telegram did not accept the message: {}",
+                    response.status()
+                )
             );
             false
         }
         Err(error) => {
-            eprintln!("[watch] Telegram недоступен: {}", error.without_url());
+            eprintln!(
+                "{}",
+                sayf!(
+                    "[watch] Telegram недоступен: {}",
+                    "[watch] Telegram is unreachable: {}",
+                    error.without_url()
+                )
+            );
             false
         }
     }
@@ -350,7 +378,13 @@ pub async fn run(options: Options) -> Result<()> {
     )?;
     let proxy_label = proxy.telegram_url().map(crate::proxy::masked);
     if let Some(label) = &proxy_label {
-        eprintln!("[watch] Telegram через прокси: {label}");
+        eprintln!(
+            "{}",
+            sayf!(
+                "[watch] Telegram через прокси: {label}",
+                "[watch] Telegram through the proxy: {label}"
+            )
+        );
     }
     let (client, telegram_client) = clients(&proxy)?;
     let port = watch.port()?;
@@ -359,8 +393,14 @@ pub async fn run(options: Options) -> Result<()> {
     let mut outbox = Outbox::default();
     let mut log: VecDeque<String> = VecDeque::new();
     eprintln!(
-        "[watch] слежу за {} раз в {} с; тревога после {} неудач подряд",
-        watch.alive_url, watch.interval_secs, watch.misses
+        "{}",
+        sayf!(
+            "[watch] слежу за {} раз в {} с; тревога после {} неудач подряд",
+            "[watch] checking {} every {} s; alarm after {} failures in a row",
+            watch.alive_url,
+            watch.interval_secs,
+            watch.misses
+        )
     );
     loop {
         let is_up = alive(&client, &watch.alive_url).await;
@@ -368,31 +408,37 @@ pub async fn run(options: Options) -> Result<()> {
             println!(
                 "{}",
                 if is_up {
-                    "шлюз отвечает"
+                    say("шлюз отвечает", "the gateway answers")
                 } else {
-                    "шлюз не отвечает"
+                    say("шлюз не отвечает", "the gateway does not answer")
                 }
             );
             return if is_up {
                 Ok(())
             } else {
-                bail!("шлюз не отвечает")
+                bail!(
+                    "{}",
+                    sayf!("шлюз не отвечает", "the gateway does not answer")
+                )
             };
         }
         let now = unix_ms();
         for action in machine.step(is_up, now) {
             let text = match action {
-                Action::Alarm { since_ms } => format!(
+                Action::Alarm { since_ms } => sayf!(
                     "Шлюз agentsflow не отвечает с {}. Запуски отделов могут стоять.",
+                    "The agentsflow gateway has not answered since {}. Department runs may be standing still.",
                     clock(since_ms, offset)
                 ),
-                Action::Recovered { down_ms } => format!(
+                Action::Recovered { down_ms } => sayf!(
                     "Шлюз agentsflow снова работает (не отвечал {} мин). Что было прервано, пришлёт сам шлюз.",
+                    "The agentsflow gateway works again (it was silent for {} min). The gateway itself will report what was interrupted.",
                     down_ms.div_ceil(60_000)
                 ),
                 Action::Kill => match end_gateway(port) {
-                    Ok(pid) => format!(
-                        "Процесс шлюза (pid {pid}) завис и завершён. Автозапуск поднимет новый."
+                    Ok(pid) => sayf!(
+                        "Процесс шлюза (pid {pid}) завис и завершён. Автозапуск поднимет новый.",
+                        "The gateway process (pid {pid}) hung and was ended. Autostart will bring up a new one."
                     ),
                     Err(error) => {
                         // Nothing to end: the process is gone, its restarter has it.
@@ -423,11 +469,21 @@ pub async fn run(options: Options) -> Result<()> {
                 .await;
             if !outbox.is_empty() {
                 eprintln!(
-                    "[watch] не дошло до Telegram: {} сообщ., повторю при следующем взгляде",
-                    outbox.len()
+                    "{}",
+                    sayf!(
+                        "[watch] не дошло до Telegram: {} сообщ., повторю при следующем взгляде",
+                        "[watch] did not reach Telegram: {} message(s), will retry on the next check",
+                        outbox.len()
+                    )
                 );
                 if let Some(label) = &proxy_label {
-                    eprintln!("[watch] отправка шла через прокси {label}; напрямую не пойдёт");
+                    eprintln!(
+                        "{}",
+                        sayf!(
+                            "[watch] отправка шла через прокси {label}; напрямую не пойдёт",
+                            "[watch] the message went through the proxy {label}; it will not go directly"
+                        )
+                    );
                 }
             }
         }

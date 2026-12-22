@@ -578,12 +578,12 @@ impl Mapper {
     fn mail(&self, ts: u64, from: &AgentId, subject: &str, body: &str) -> Vec<Notification> {
         let l = self.lang;
         if from.as_str() == crate::runs::NOTICE_FROM {
-            if !subject.contains("лимит") {
+            if !subject.contains("лимит") && !subject.contains(" limit ") {
                 return Vec::new();
             }
-            let exhausted = subject.contains("исчерпан");
-            let spent = number_after(body, "потратил $");
-            let limit = number_after(body, " из $");
+            let exhausted = subject.contains("исчерпан") || subject.contains("used up");
+            let spent = number_after(body, "потратил $").or_else(|| number_after(body, " spent $"));
+            let limit = number_after(body, " из $").or_else(|| number_after(body, " of $"));
             let text = match (spent, limit) {
                 (Some(spent), Some(limit)) => match l {
                     Lang::Ru => format!("Потрачено ${spent:.2} из ${limit:.2} за месяц."),
@@ -823,47 +823,56 @@ fn task_is_top_level(work: &WorkInfo) -> bool {
 /// failure and its text stays home. `None` for the kind: nothing to report.
 fn stuck_note(lang: Lang, work: &WorkInfo) -> (Option<Kind>, String) {
     let reason = work.stuck_reason.as_deref().unwrap_or("");
+    let is = |starts: &[&str]| starts.iter().any(|start| reason.starts_with(start));
     let known =
         |ru: &'static str, en: &'static str| (Some(Kind::Stuck), tr(lang, ru, en).to_owned());
-    if reason.starts_with("ревью не пройдено") {
+    if is(&["ревью не пройдено", "the review did not pass"]) {
         known(
             "Ревью не пройдено за отведённые круги.",
             "The review did not pass within the allowed rounds.",
         )
-    } else if reason.starts_with("превышено число шагов") {
+    } else if is(&["превышено число шагов", "the workflow ran out of steps"]) {
         known(
             "Превышено число шагов workflow.",
             "The workflow ran out of steps.",
         )
-    } else if reason.starts_with("вышло время") {
+    } else if is(&["вышло время", "time ran out"]) {
         known(
             "Вышло время, отведённое на задачу.",
             "The task ran out of time.",
         )
-    } else if reason.starts_with("превышен бюджет") {
+    } else if is(&["превышен бюджет", "task budget of"]) {
         known("Превышен бюджет задачи.", "The task budget was exceeded.")
-    } else if reason.starts_with("кончился месячный") {
+    } else if is(&["кончился месячный", "the department's monthly limit"]) {
         known(
             "Кончился месячный лимит отдела.",
             "The department's monthly limit is used up.",
         )
-    } else if reason.starts_with("сервер перезапущен") {
+    } else if is(&["сервер перезапущен", "the server restarted"]) {
         known(
             "Запуск оборвал перезапуск сервера.",
             "A restart of the gateway cut the run off.",
         )
-    } else if reason.starts_with("зависимость") || reason.starts_with("заказ другому отделу")
-    {
+    } else if is(&[
+        "зависимость",
+        "заказ другому отделу",
+        "dependency ",
+        "order for another department",
+    ]) {
         known(
             "Зависимость отменена или заказ не принят.",
             "A dependency was cancelled or an order was refused.",
         )
     } else if reason.is_empty() {
         known("Задача остановлена.", "The task was stopped.")
-    } else if reason.starts_with("остановлено")
-        || reason.starts_with("сервер остановлен")
-        || reason.starts_with("молчал")
-    {
+    } else if is(&[
+        "остановлено",
+        "сервер остановлен",
+        "молчал",
+        "stopped",
+        "the server stopped",
+        "silent",
+    ]) {
         // The owner stopped it (also from the card of a silent run), or the
         // gateway is shutting down.
         (None, String::new())

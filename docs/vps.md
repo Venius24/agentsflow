@@ -35,7 +35,7 @@ codex login     # способ входа без браузера — в codex l
 
 ```sh
 curl https://sh.rustup.rs -sSf | sh -s -- -y && . ~/.cargo/env
-git clone <ваш репозиторий agentsflow> ~/agentsflow
+git clone https://github.com/Venius24/agentsflow ~/agentsflow
 cd ~/agentsflow && cargo build --release
 sudo install target/release/agentsflow /usr/local/bin/   # из-под пользователя с sudo
 agentsflow doctor --live
@@ -43,7 +43,7 @@ agentsflow doctor --live
 
 `doctor --live` даёт каждому CLI по короткой задаче и показывает, что вход и формат вывода в порядке.
 
-Если не хочется собирать на сервере, поставьте готовый бинарь вместо сборки: [скрипт установки](../README.md#установка) (кладёт `agentsflow` в `~/.local/bin`) или архив для Linux со страницы релизов. Файл службы ниже ждёт бинарь в `/usr/local/bin/agentsflow`: скопируйте его туда через `sudo install` или поменяйте `ExecStart` в юните.
+Если не хочется собирать на сервере, поставьте готовый бинарь вместо сборки: [скрипт установки](reference.md#установка) (кладёт `agentsflow` в `~/.local/bin`) или архив для Linux со страницы релизов. Файл службы ниже ждёт бинарь в `/usr/local/bin/agentsflow`: скопируйте его туда через `sudo install` или поменяйте `ExecStart` в юните.
 
 ## 4. Дом
 
@@ -71,7 +71,7 @@ journalctl -u agentsflow -f
 
 Бот отвечает только пользователям из `AGENTSFLOW_TELEGRAM_USERS`. Напишите ему `/help`, потом задачу текстом.
 
-Если с сервера недоступен Telegram или API модели, добавьте в `/etc/agentsflow.env` строку `AGENTSFLOW_PROXY=socks5h://127.0.0.1:9050` (Tor на самом сервере; `tor` означает то же самое) или адрес вашего HTTP-прокси, либо задайте `[proxy]` в `agentsflow.toml` дома. Служба `agentsflow-watch` читает тот же файл, поэтому её сообщения в Telegram тоже пойдут через прокси. Прокси нужен и CLI агентов, но шлюз лишь передаёт им переменные окружения: о Node-CLI, которые не понимают `socks5://`, и о том, что недоступный прокси не обходится напрямую, — в [README](../README.md#прокси). Проверка с сервера: `agentsflow doctor --live`.
+Если с сервера недоступен Telegram или API модели, добавьте в `/etc/agentsflow.env` строку `AGENTSFLOW_PROXY=socks5h://127.0.0.1:9050` (Tor на самом сервере; `tor` означает то же самое) или адрес вашего HTTP-прокси, либо задайте `[proxy]` в `agentsflow.toml` дома. Служба `agentsflow-watch` читает тот же файл, поэтому её сообщения в Telegram тоже пойдут через прокси. Прокси нужен и CLI агентов, но шлюз лишь передаёт им переменные окружения: о Node-CLI, которые не понимают `socks5://`, и о том, что недоступный прокси не обходится напрямую, — в [справочнике](reference.md#прокси). Проверка с сервера: `agentsflow doctor --live`.
 
 Сторож — отдельная служба, которая раз в минуту спрашивает шлюз «ты жив?», пишет вам в Telegram, если он замолчал, и завершает зависший процесс, чтобы systemd поднял новый. Он берёт токен бота и ваш ID из того же `/etc/agentsflow.env`:
 

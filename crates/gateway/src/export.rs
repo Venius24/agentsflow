@@ -1,3 +1,4 @@
+use crate::i18n::say;
 use agentsflow_events::{AgentId, Envelope, Event, Role, TaskSnapshot, TaskStatus, WorkflowStatus};
 use std::fmt::Write;
 
@@ -61,7 +62,7 @@ pub fn render_markdown_with_tasks(events: &[Envelope], current_tasks: &[TaskSnap
     let mut tasks = current_tasks.to_vec();
     if !tasks.is_empty() {
         tasks.sort_by_key(|task| task.created_ms);
-        out.push_str("\n## Задачи\n");
+        out.push_str(say("\n## Задачи\n", "\n## Tasks\n"));
         for (status, title) in [
             (TaskStatus::Backlog, "Backlog"),
             (TaskStatus::Todo, "Todo"),

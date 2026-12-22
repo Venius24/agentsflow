@@ -1,4 +1,5 @@
 use crate::hub::{Actor, Hub};
+use crate::i18n::{say, sayf, templates_en};
 use agentsflow_events::{AgentId, Event, Role, WorkflowStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -797,13 +798,14 @@ async fn run_step(
     let prompt = if notes.is_empty() {
         prompt
     } else {
-        format!(
+        sayf!(
             "Сообщение хозяина, пришло, пока ты ждал своей очереди:
 {}
 
 ---
 
 {prompt}",
+            "A message from the owner, it came while you waited for your turn:\n{}\n\n---\n\n{prompt}",
             notes.join(
                 "
 
@@ -819,11 +821,11 @@ async fn run_step(
         if notes.is_empty() {
             break;
         }
-        let prompt = format!(
+        let prompt = sayf!(
             "Хозяин написал, пока ты работал:
 {}
 
-Учти это. Если это меняет результат, поправь его. Ответь заново целиком, в том виде, которого требовал прошлый запрос, включая последнюю строку с вердиктом, если она была нужна.",
+Учти это. Если это меняет результат, поправь его. Ответь заново целиком, в том виде, которого требовал прошлый запрос, включая последнюю строку с вердиктом, если она была нужна.", "The owner wrote while you were working:\n{}\n\nTake it into account. If it changes the result, correct the result. Answer again in full, in the form the previous request asked for, including the last line with the verdict if one was needed.",
             notes.join("
 
 ")
@@ -876,7 +878,8 @@ async fn supervised_turn(
         text = format!(
             "{prompt}
 
-{HUNG_NOTE}"
+{}",
+            say(HUNG_NOTE, templates_en::HUNG_NOTE)
         );
     }
 }
@@ -990,7 +993,7 @@ async fn execute_steps(
                 if hold {
                     wait_for_owner(context, stop).await?;
                 }
-                Some(RESTART_NOTE)
+                Some(say(RESTART_NOTE, templates_en::RESTART_NOTE))
             }
             None => None,
         };

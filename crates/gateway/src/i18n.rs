@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 mod files_en;
 mod screens_en;
+pub(crate) mod templates_en;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Lang {
@@ -16,10 +17,65 @@ pub(crate) fn default_lang() -> Lang {
     match OVERRIDE.load(Ordering::Relaxed) {
         1 => Lang::Ru,
         2 => Lang::En,
-        _ if std::env::var("AGENTSFLOW_LANG").as_deref() == Ok("en") => Lang::En,
-        _ => Lang::Ru,
+        _ => match std::env::var("AGENTSFLOW_LANG").as_deref() {
+            Ok("en") => Lang::En,
+            Ok("ru") => Lang::Ru,
+            _ => system_lang(),
+        },
     }
 }
+
+/// Russian when the system lists Russian among its languages, else English.
+/// The page does the same with the browser's language.
+#[cfg(not(test))]
+fn system_lang() -> Lang {
+    static SYSTEM: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| from_locales(sys_locale::get_locales()))
+}
+
+/// The unit tests check the Russian texts on any machine.
+#[cfg(test)]
+fn system_lang() -> Lang {
+    Lang::Ru
+}
+
+fn from_locales(locales: impl Iterator<Item = String>) -> Lang {
+    let russian = |locale: String| {
+        let locale = locale.to_ascii_lowercase();
+        locale == "ru" || locale.starts_with("ru-") || locale.starts_with("ru_")
+    };
+    if locales.into_iter().any(russian) {
+        Lang::Ru
+    } else {
+        Lang::En
+    }
+}
+
+/// One text in the process language: the console, the log, errors of the API,
+/// notices to the owner and the prompts the gateway writes for the agents.
+pub(crate) fn say(ru: &'static str, en: &'static str) -> &'static str {
+    match default_lang() {
+        Lang::Ru => ru,
+        Lang::En => en,
+    }
+}
+
+/// `format!` with a Russian and an English template over the same values.
+macro_rules! sayf {
+    ($ru:literal, $en:literal $(,)?) => {
+        match $crate::i18n::default_lang() {
+            $crate::i18n::Lang::Ru => format!($ru),
+            $crate::i18n::Lang::En => format!($en),
+        }
+    };
+    ($ru:literal, $en:literal, $($arg:tt)+) => {
+        match $crate::i18n::default_lang() {
+            $crate::i18n::Lang::Ru => format!($ru, $($arg)+),
+            $crate::i18n::Lang::En => format!($en, $($arg)+),
+        }
+    };
+}
+pub(crate) use sayf;
 
 #[allow(dead_code)]
 pub(crate) fn set_default(lang: Lang) {
@@ -453,6 +509,15 @@ mod tests {
         assert_eq!(tr(Lang::Ru, "Язык"), "Язык");
         assert_eq!(tr(Lang::En, "Язык"), "Language");
         assert_eq!(tr(Lang::En, "unknown"), "unknown");
+    }
+    #[test]
+    fn system_languages_choose_the_language() {
+        let lang = |list: &[&str]| from_locales(list.iter().map(|l| (*l).to_owned()));
+        assert_eq!(lang(&["ru-RU"]), Lang::Ru);
+        assert_eq!(lang(&["en-US", "ru_RU.UTF-8"]), Lang::Ru);
+        assert_eq!(lang(&["en-GB", "de-DE"]), Lang::En);
+        assert_eq!(lang(&["run", "C"]), Lang::En);
+        assert_eq!(lang(&[]), Lang::En);
     }
     #[test]
     fn plurals() {

@@ -4,6 +4,7 @@
 //! the workflow at the interrupted step after it starts again. It is removed
 //! when the run ends; a graceful stop of the server keeps it.
 
+use crate::i18n::sayf;
 use crate::workflow::Checkpoint;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -223,7 +224,11 @@ impl Journal {
             written = save(&self.dir, &state);
         }
         if let Err(error) = written {
-            let message = format!("Журнал запуска {} не записан: {error}", state.task);
+            let message = sayf!(
+                "Журнал запуска {} не записан: {error}",
+                "The run journal of {} was not written: {error}",
+                state.task
+            );
             crate::server_diag!("{message}");
             *self.failure.borrow_mut() = Some(message.clone());
             anyhow::bail!("{message}");
@@ -277,7 +282,13 @@ impl Journal {
 
     pub fn clear(&self) {
         if let Err(error) = clear(&self.dir) {
-            crate::server_diag!("журнал запуска не удалён: {error}");
+            crate::server_diag!(
+                "{}",
+                sayf!(
+                    "журнал запуска не удалён: {error}",
+                    "the run journal was not removed: {error}"
+                )
+            );
         }
     }
 }

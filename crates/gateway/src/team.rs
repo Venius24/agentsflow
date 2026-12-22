@@ -1,3 +1,4 @@
+use crate::i18n::{say, sayf, templates_en};
 use agentsflow_events::{AgentId, AgentKind};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -198,8 +199,8 @@ impl Team {
     }
     pub fn preset(name: &str) -> Result<Self> {
         match name {
-            "trio" => Self::from_toml(TEMPLATE),
-            "pair" => Self::from_toml(PAIR),
+            "trio" => Self::from_toml(say(TEMPLATE, templates_en::TEAM)),
+            "pair" => Self::from_toml(say(PAIR, templates_en::PAIR)),
             _ => bail!("unknown team preset: {name}"),
         }
     }
@@ -319,11 +320,15 @@ fn init(path: &Path) -> Result<()> {
                 path.display()
             )
         })?;
-    file.write_all(TEMPLATE.as_bytes())?;
+    file.write_all(say(TEMPLATE, templates_en::TEAM).as_bytes())?;
     println!(
-        "{}\nзапустите: agentsflow serve --team {}",
-        path.display(),
-        path.display()
+        "{}",
+        sayf!(
+            "{}\nзапустите: agentsflow serve --team {}",
+            "{}\nstart it with: agentsflow serve --team {}",
+            path.display(),
+            path.display()
+        )
     );
     Ok(())
 }

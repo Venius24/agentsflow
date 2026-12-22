@@ -11,6 +11,7 @@
 //! one file would show something that never existed.
 
 use crate::home::Home;
+use crate::i18n::{say, sayf};
 use agentsflow_events::{Envelope, Event, TaskSnapshot};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -88,19 +89,29 @@ impl TaskDiff {
     /// One line on where the changes come from, the same words as the page.
     pub fn source_label(&self) -> String {
         let mut text = match self.source {
-            Source::Git => format!(
+            Source::Git => sayf!(
                 "Ветка {} против {}, только закоммиченное.",
-                self.branch.as_deref().unwrap_or("задачи"),
-                self.base.as_deref().unwrap_or("базы")
+                "Branch {} against {}, committed changes only.",
+                self.branch
+                    .as_deref()
+                    .unwrap_or(say("задачи", "of the task")),
+                self.base.as_deref().unwrap_or(say("базы", "the base"))
             ),
-            Source::Events => "Правки из ленты агентов, каждая отдельно и по порядку.".to_owned(),
-            Source::None => "Правок нет.".to_owned(),
+            Source::Events => say(
+                "Правки из ленты агентов, каждая отдельно и по порядку.",
+                "Changes from the agents' feed, each one separately and in order.",
+            )
+            .to_owned(),
+            Source::None => say("Правок нет.", "No changes.").to_owned(),
         };
         if let Some(note) = &self.note {
             text = format!("{note} {text}");
         }
         if self.truncated {
-            text.push_str(" Показано не всё: правки больше 2 МБ.");
+            text.push_str(say(
+                " Показано не всё: правки больше 2 МБ.",
+                " Not everything is shown: the changes exceed 2 MB.",
+            ));
         }
         text
     }
@@ -117,16 +128,18 @@ impl TaskDiff {
                     }
                 }
                 if file.patches.is_empty() {
-                    out.push_str(&format!(
+                    out.push_str(&sayf!(
                         "# {}: не показано, правки больше 2 МБ\n",
+                        "# {}: not shown, the changes exceed 2 MB\n",
                         file.path
                     ));
                 }
                 continue;
             }
             for (index, patch) in file.patches.iter().enumerate() {
-                out.push_str(&format!(
+                out.push_str(&sayf!(
                     "# {} · правка {}{}\n",
+                    "# {} · edit {}{}\n",
                     file.path,
                     index + 1,
                     patch
@@ -140,8 +153,9 @@ impl TaskDiff {
                 }
             }
             if file.truncated {
-                out.push_str(&format!(
+                out.push_str(&sayf!(
                     "# {}: часть правок не показана, их больше 2 МБ\n",
+                    "# {}: some changes are not shown, they exceed 2 MB\n",
                     file.path
                 ));
             }
@@ -185,12 +199,25 @@ fn task_diff_within(
         match repo_in_run(&run) {
             Some(repo) => match from_git(&repo, &branches, limit) {
                 Ok(diff) if !diff.files.is_empty() || events.files.is_empty() => return diff,
-                Ok(_) => note = Some("В ветке задачи пока нет коммитов.".to_owned()),
-                Err(error) => note = Some(format!("git не показал правки: {error:#}.")),
+                Ok(_) => {
+                    note = Some(
+                        say(
+                            "В ветке задачи пока нет коммитов.",
+                            "The task branch has no commits yet.",
+                        )
+                        .to_owned(),
+                    )
+                }
+                Err(error) => {
+                    note = Some(sayf!(
+                        "git не показал правки: {error:#}.",
+                        "git did not show the changes: {error:#}."
+                    ))
+                }
             },
             None if std::fs::symlink_metadata(run.join("repo")).is_ok() => {
                 note = Some(
-                    "Копия репозитория задачи — ссылка или без своей папки .git, её не читаю."
+                    say("Копия репозитория задачи — ссылка или без своей папки .git, её не читаю.", "The task's copy of the repository is a link or has no .git folder of its own, so I do not read it.")
                         .to_owned(),
                 );
             }
@@ -258,7 +285,9 @@ fn git(repo: &Path, args: &[&str], cap: usize) -> Result<(Vec<u8>, bool)> {
     ] {
         command.env_remove(name);
     }
-    let mut child = command.spawn().context("git не запустился")?;
+    let mut child = command
+        .spawn()
+        .context(say("git не запустился", "git did not start"))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
@@ -280,7 +309,10 @@ fn git(repo: &Path, args: &[&str], cap: usize) -> Result<(Vec<u8>, bool)> {
     });
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
-        if let Some(status) = child.try_wait().context("git не дождался")? {
+        if let Some(status) = child
+            .try_wait()
+            .context(say("git не дождался", "could not wait for git"))?
+        {
             break Some(status);
         }
         if Instant::now() >= deadline {
@@ -293,7 +325,14 @@ fn git(repo: &Path, args: &[&str], cap: usize) -> Result<(Vec<u8>, bool)> {
     let mut bytes = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     let Some(status) = status else {
-        bail!("git не ответил за {} с", GIT_TIMEOUT.as_secs());
+        bail!(
+            "{}",
+            sayf!(
+                "git не ответил за {} с",
+                "git did not answer within {} s",
+                GIT_TIMEOUT.as_secs()
+            )
+        );
     };
     if bytes.len() > cap {
         bytes.truncate(cap);
@@ -317,7 +356,8 @@ fn git_line(repo: &Path, args: &[&str]) -> Option<String> {
 
 fn from_git(repo: &Path, branches: &[String], limit: usize) -> Result<TaskDiff> {
     let commit = |spec: &str| git_line(repo, &["rev-parse", "--verify", "--quiet", spec]);
-    let head = commit("HEAD^{commit}").context("в копии нет коммитов")?;
+    let head =
+        commit("HEAD^{commit}").context(say("в копии нет коммитов", "the copy has no commits"))?;
     // The clone was made from the owner's repository: its `origin/HEAD` is
     // the branch the task was cut from.
     let mut candidates: Vec<String> = git_line(
@@ -343,9 +383,14 @@ fn from_git(repo: &Path, branches: &[String], limit: usize) -> Result<TaskDiff> 
     let (label, tip) = candidates
         .iter()
         .find_map(|name| commit(&format!("{name}^{{commit}}")).map(|tip| (name.clone(), tip)))
-        .context("не нашлась базовая ветка (origin/HEAD, main, master)")?;
-    let base = git_line(repo, &["merge-base", &head, &tip])
-        .context("у ветки и базы нет общего коммита")?;
+        .context(say(
+            "не нашлась базовая ветка (origin/HEAD, main, master)",
+            "no base branch was found (origin/HEAD, main, master)",
+        ))?;
+    let base = git_line(repo, &["merge-base", &head, &tip]).context(say(
+        "у ветки и базы нет общего коммита",
+        "the branch and the base have no common commit",
+    ))?;
     let branch = git_line(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
     let (list, list_cut) = git(
         repo,

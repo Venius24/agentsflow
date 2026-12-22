@@ -6,8 +6,6 @@ A mode in which you write tasks as plain text and everything else happens on its
 
 The reasoning and decisions behind this are in [specs/001-departments](../specs/001-departments/spec.md) (in Russian). Server installation is in [vps.en.md](vps.en.md).
 
-The web page and the Telegram bot are in Russian for now. Interface labels are quoted in Russian with an English gloss the first time they appear, for example "Ждёт вас" ("Waiting for you").
-
 ## Quick start
 
 ```sh
@@ -16,9 +14,9 @@ agentsflow home check ~/home       # check it after editing
 agentsflow serve --home ~/home --telegram
 ```
 
-Telegram is configured with the variables `AGENTSFLOW_TELEGRAM_TOKEN` and `AGENTSFLOW_TELEGRAM_USERS` (see the README, [Telegram section](../README.en.md#telegram)). After that, just write to the bot:
+Telegram is configured with the variables `AGENTSFLOW_TELEGRAM_TOKEN` and `AGENTSFLOW_TELEGRAM_USERS` (see [Telegram in the reference](reference.en.md#telegram)). After that, just write to the bot:
 
-> Make a post for the channel about the Orca launch, check the Baitak stock, and see what is being written about the AI-agent market.
+> Write a post for our channel about the new release, find out why the import crashes on an empty file, and see what is being written about the AI-agent market.
 
 ## The home
 
@@ -39,11 +37,11 @@ The home is a git repository: every added rule, new department and limit change 
 ## How a task goes
 
 1. **Triage.** Your message goes to a fresh orchestrator session. It answers with a plan: which tasks, for which departments, with what risk, and what to ask you. The gateway checks every action and creates cards.
-2. **Questions.** If answering would otherwise mean guessing, the task waits: a card with the questions and a "✍ Ответить" ("✍ Answer") button arrives in Telegram.
-3. **New department.** If no department fits, the orchestrator proposes one: "✅ Создать отдел" ("✅ Create department") or "В общий отдел" ("To the common department").
+2. **Questions.** If answering would otherwise mean guessing, the task waits: a card with the questions and a "✍ Answer" button arrives in Telegram.
+3. **New department.** If no department fits, the orchestrator proposes one: "✅ Create department" or "To the common department".
 4. **Run.** The department receives a brief (`runs/<task>/brief.md`): rules, a digest of memory, the task, your answers and input data. The department's workflow, usually doer → reviewer → fix, runs until the reviewer approves or the loop limit is reached.
-5. **Acceptance.** An `internal` task (a report, an analysis, a draft for you) is accepted by the orchestrator: it accepts, returns it once with a comment, or hands it to you. An `external` task (a post, a letter, a change in someone else's system) always comes to you: "✅ Принять" ("✅ Accept"), "🔁 Ещё круг" ("🔁 Another round"), "✍ Вернуть с замечанием" ("✍ Return with a comment").
-6. **Stuck.** Review not passed, time ran out, budget spent: the task stops and a summary arrives with what was done, how much was spent, and the buttons "Ещё круг" and "Закрыть" ("Close").
+5. **Acceptance.** An `internal` task (a report, an analysis, a draft for you) is accepted by the orchestrator: it accepts, returns it once with a comment, or hands it to you. An `external` task (a post, a letter, a change in someone else's system) always comes to you: "✅ Accept", "🔁 Another round", "✍ Return with a comment".
+6. **Stuck.** Review not passed, time ran out, budget spent: the task stops and a summary arrives with what was done, how much was spent, and the buttons "Another round" and "Close".
 
 If the gateway crashed or was restarted in the middle of a run, the task does not start over: after the start it continues from the interrupted step (see "Gateway restart").
 
@@ -117,7 +115,7 @@ next = "review"
 
 [[schedule]]                    # optional, as many as you like
 cron = "0 9 * * mon-fri"        # minute hour day month weekday
-task = "Yesterday's Baitak sales summary"
+task = "Summary of yesterday's sales"
 title = "Morning summary"
 ```
 
@@ -136,7 +134,7 @@ These agents are not started until needed. A Codex doer has a catch: without `[p
 
 ## Mentor
 
-One strong model holds the intent of the task: it writes the brief for the doer and checks the result itself, in the same session. The doers stay those listed in the department. You switch it on and off on the "Сцена" ("Scene") page (bottom left), in the bot with the command `/mentor`, or through `POST /api/mentor {"preset": "..."}`:
+One strong model holds the intent of the task: it writes the brief for the doer and checks the result itself, in the same session. The doers stay those listed in the department. You switch it on and off on the "Scene" page (bottom left), in the bot with the command `/mentor`, or through `POST /api/mentor {"preset": "..."}`:
 
 | Choice | Model | Effort |
 |---|---|---|
@@ -153,9 +151,9 @@ One strong model holds the intent of the task: it writes the brief for the doer 
 ## Memory and rules
 
 - When an agent learns something useful for later tasks, it appends it to `memory.md` in the run folder. After the run the gateway moves the entry into `memory/notes.md` with the date and task number; the tail of the memory goes into every following brief (`memory_digest_kb`).
-- An agent proposes a permanent rule in `rule.md`. You receive a card with "📜 Добавить / Отклонить" ("📜 Add / Reject"). An added rule is appended to `AGENTS.md` as a separate commit; a rejected one is remembered in `memory/rejected.md` and is not proposed again.
+- An agent proposes a permanent rule in `rule.md`. You receive a card with "📜 Add / Reject". An added rule is appended to `AGENTS.md` as a separate commit; a rejected one is remembered in `memory/rejected.md` and is not proposed again.
 - The orchestrator also proposes rules (for example, when you write "remember: reports are always in xlsx"), for a department or for itself.
-- `/rules` in the bot: open proposals and the latest rules with a "↩ Отменить" ("↩ Undo") button (`git revert`).
+- `/rules` in the bot: open proposals and the latest rules with a "↩ Undo" button (`git revert`).
 
 ## Orders between departments
 
@@ -163,7 +161,7 @@ If a department needs another's result (PR needs numbers from analytics), the ag
 
 ## Department questions
 
-If a task cannot be done without your answers, the agent writes the questions in `questions.md`, one per line. The run ends there without review, the task waits, and you get a "✍ Ответить" card; after your answer the department starts again with the answers in the brief. An order to another department works the same way: no review after `request.md`. If you answer "as you see fit", the department treats that as an answer and decides itself.
+If a task cannot be done without your answers, the agent writes the questions in `questions.md`, one per line. The run ends there without review, the task waits, and you get a "✍ Answer" card; after your answer the department starts again with the answers in the brief. An order to another department works the same way: no review after `request.md`. If you answer "as you see fit", the department treats that as an answer and decides itself.
 
 ## Isolation
 
@@ -171,11 +169,11 @@ A department run works in its own folder and may read its own department: rules,
 
 ## Spend
 
-Every turn is recorded in `.agentsflow/ledger.jsonl` with its tokens: Claude reports its own cost, while Codex is computed from tokens and the prices `[prices.codex."<model>"]` in `agentsflow.toml` (without a price it is not counted in dollars, but its tokens appear on a separate line, "без цены" ("no price")). Task cards, departments on the page and `/spend` show dollars and tokens: `$0.25 · 340k → 3k токенов` (input → output; "токенов" means "tokens"). A task that exceeds its budget is stopped. A department that has used up `month_usd` stops runs and holds the queue; at `warn_ratio` a warning arrives. `/spend` in the bot shows the month's spend and raises the limit by 50%.
+Every turn is recorded in `.agentsflow/ledger.jsonl` with its tokens: Claude reports its own cost, while Codex is computed from tokens and the prices `[prices.codex."<model>"]` in `agentsflow.toml` (without a price it is not counted in dollars, but its tokens appear on a separate line, "no price"). Task cards, departments on the page and `/spend` show dollars and tokens: `$0.25 · 340k → 3k tokens` (input → output). A task that exceeds its budget is stopped. A department that has used up `month_usd` stops runs and holds the queue; at `warn_ratio` a warning arrives. `/spend` in the bot shows the month's spend and raises the limit by 50%.
 
 ## Schedules
 
-`[[schedule]]` in a department puts a task in the queue on a five-field cron (`*`, lists, ranges, `*/15` steps, names such as `mon`/`jan`, `@daily`, `@weekly`, `@monthly`). Time follows `utc_offset` in `agentsflow.toml` (for example `"+05:00"`). After a server restart a firing is not repeated, and one missed during downtime runs once. `/schedules`: pause, "⚡ Сейчас" ("⚡ Now").
+`[[schedule]]` in a department puts a task in the queue on a five-field cron (`*`, lists, ranges, `*/15` steps, names such as `mon`/`jan`, `@daily`, `@weekly`, `@monthly`). Time follows `utc_offset` in `agentsflow.toml` (for example `"+05:00"`). After a server restart a firing is not repeated, and one missed during downtime runs once. `/schedules`: pause, "⚡ Now".
 
 ## Run supervision
 
@@ -183,8 +181,8 @@ The gateway watches a running run for silence: any event from its agents (a thou
 
 When a run is silent longer than allowed:
 
-- **`on_stall = "restart"` (the default).** The step is restarted once in a fresh session, and the agent gets a note: the previous session hung, the files in the run folder are still there, continue from this point and do not repeat sends, publications and pushes that were already done. You receive a message "Шаг перезапущен" ("Step restarted"). If the step has already done something outward, there is no automatic restart: repeating such an action would be worse than silence. The guard counts as "outward" everything that is not on a short list of known local programs (reading, building, testing, editing files): `git push`, `gh`, `curl` and `wget` with a write, `npm publish`, `docker push`, `ssh`, a letter, a message, a write through a connector. An unfamiliar program, and a command inside `bash -lc`, `$(...)` or parentheses, are analysed the same way, and if it cannot be parsed, that also counts as "outward".
-- **`on_stall = "notify"`, a second stuck round of the same step, or an outward action.** The task card (page and Telegram) shows "молчит N мин" ("silent for N min") and three buttons: "Подождать ещё" ("Wait more", one more silence period), "Перезапустить шаг" ("Restart the step"), "Остановить" ("Stop").
+- **`on_stall = "restart"` (the default).** The step is restarted once in a fresh session, and the agent gets a note: the previous session hung, the files in the run folder are still there, continue from this point and do not repeat sends, publications and pushes that were already done. You receive a message "Step restarted". If the step has already done something outward, there is no automatic restart: repeating such an action would be worse than silence. The guard counts as "outward" everything that is not on a short list of known local programs (reading, building, testing, editing files): `git push`, `gh`, `curl` and `wget` with a write, `npm publish`, `docker push`, `ssh`, a letter, a message, a write through a connector. An unfamiliar program, and a command inside `bash -lc`, `$(...)` or parentheses, are analysed the same way, and if it cannot be parsed, that also counts as "outward".
+- **`on_stall = "notify"`, a second stuck round of the same step, or an outward action.** The task card (page and Telegram) shows "silent for N min" and three buttons: "Wait more", "Restart the step", "Stop".
 
 Silence is reported once; any new agent event clears the mark. For a department with `live = true` it is better to turn off the automatic restart (`on_stall = "notify"`); `home check` reminds you of this.
 
@@ -200,9 +198,9 @@ The gateway does not continue the step by itself, and asks you instead, when:
 - a restart cuts off this step for the second time in a row, so a gateway that crashes in a loop does not burn the budget;
 - the department has `on_restart = "notify"`.
 
-Such a run takes its place in the department's queue and waits: the task card (page and Telegram) shows "прерван перезапуском, шаг N" ("cut off by a restart, step N") and the same three buttons as a silent run: "Подождать ещё" ("Wait more"), "Перезапустить шаг" ("Restart the step", continue the step in a fresh session), "Остановить" ("Stop"). While it waits, the task's time does not run.
+Such a run takes its place in the department's queue and waits: the task card (page and Telegram) shows "cut off by a restart, step N" and the same three buttons as a silent run: "Wait more", "Restart the step", "Stop". While it waits, the task's time does not run.
 
-If there is nothing to continue from, the task gets stuck with a reason, and "Ещё круг" ("Another round") starts it over: there is no journal (the run was started by an older gateway), it cannot be read (then it is kept next to it as `state.broken.json`, and the gateway keeps working), the department's workflow has changed since, the budget is already spent or the time is up.
+If there is nothing to continue from, the task gets stuck with a reason, and "Another round" starts it over: there is no journal (the run was started by an older gateway), it cannot be read (then it is kept next to it as `state.broken.json`, and the gateway keeps working), the department's workflow has changed since, the budget is already spent or the time is up.
 
 After the start you get one message about all interrupted runs (on the page and in Telegram): how many continued and how many wait for your decision, with task titles, steps and reasons.
 
@@ -241,12 +239,12 @@ The agent only commits in its own copy of the repository. The gateway takes the 
 
 Delivery rules:
 
-- A branch goes out by itself only after review. A task done by a small agent alone is not delivered: the branch stays in the local copy, and a "PR не открыт" ("PR not opened") message arrives.
+- A branch goes out by itself only after review. A task done by a small agent alone is not delivered: the branch stays in the local copy, and a "PR not opened" message arrives.
 - `delivery = "pr"` is not accepted for a department without an agent with the `reviewer` role.
 - A branch that changed CI files (`.github/`, `.gitlab-ci`, `Jenkinsfile`, `.circleci/` and similar) does not go out by itself: such a push runs code with the repository's secrets, so you look at the branch and push it yourself.
 - The PR title and comment are cleaned of `@name`: nobody is pinged.
 
-If a task came from an issue or a comment, the gateway writes a closing comment of a fixed form there: the first line of the summary, a link to the PR, the spend; `@name` mentions are defused. In repositories with `own = true` the comment goes out at once; in other people's repositories it waits for your "Опубликовать комментарий" ("Post the comment") or "Не нужно" ("Not needed") in the card. The comment is written once per task: a second round after "Ещё круг" adds no new one, and "Не нужно" cancels it for good.
+If a task came from an issue or a comment, the gateway writes a closing comment of a fixed form there: the first line of the summary, a link to the PR, the spend; `@name` mentions are defused. In repositories with `own = true` the comment goes out at once; in other people's repositories it waits for your "Post the comment" or "Not needed" in the card. The comment is written once per task: a second round after "Another round" adds no new one, and "Not needed" cancels it for good.
 
 ## Changes
 
@@ -263,7 +261,7 @@ To comment, select a line number (or "Comment on file"), write a comment, and se
 
 ## Gateway watchdog
 
-`agentsflow watch --home DIR` is a separate small process that watches the gateway from outside. Every `interval_secs` it asks `GET /api/alive` (the only route without a token; it answers only `{ok, version}`). If the gateway is silent `misses` times in a row, the watchdog writes to you in Telegram directly, not through the gateway, and with `kill_hung = true` it also terminates the hung process so that autostart brings up a new one (no more than once in 5 minutes and no more than three times in a row; only the `agentsflow` process listening on the port is terminated). When the gateway answers again, you get "снова работает" ("working again"). If Telegram is unavailable at that moment, the message is not lost: the watchdog repeats it at every following look (for up to an hour, at most 20 messages). The watchdog reads only `agentsflow.toml`, so a broken `department.toml` does not stop it. After a restart the gateway itself sends one message about the interrupted runs: which continued from the interrupted step and which wait for your decision (see "Gateway restart").
+`agentsflow watch --home DIR` is a separate small process that watches the gateway from outside. Every `interval_secs` it asks `GET /api/alive` (the only route without a token; it answers only `{ok, version}`). If the gateway is silent `misses` times in a row, the watchdog writes to you in Telegram directly, not through the gateway, and with `kill_hung = true` it also terminates the hung process so that autostart brings up a new one (no more than once in 5 minutes and no more than three times in a row; only the `agentsflow` process listening on the port is terminated). When the gateway answers again, you get "working again". If Telegram is unavailable at that moment, the message is not lost: the watchdog repeats it at every following look (for up to an hour, at most 20 messages). The watchdog reads only `agentsflow.toml`, so a broken `department.toml` does not stop it. After a restart the gateway itself sends one message about the interrupted runs: which continued from the interrupted step and which wait for your decision (see "Gateway restart").
 
 ```toml
 # agentsflow.toml
@@ -287,7 +285,7 @@ The watchdog needs the same `AGENTSFLOW_TELEGRAM_TOKEN` and `AGENTSFLOW_TELEGRAM
 
 ## Proxy
 
-If Telegram or a model provider is unreachable from your network, all outgoing traffic of the gateway and the agents can go through a proxy (HTTP, HTTPS, SOCKS5, Tor). The address and the order of precedence (`--proxy`, `AGENTSFLOW_PROXY`, the table below) are described in the [README](../README.en.md#proxy). In `--home` mode the settings live in `agentsflow.toml`:
+If Telegram or a model provider is unreachable from your network, all outgoing traffic of the gateway and the agents can go through a proxy (HTTP, HTTPS, SOCKS5, Tor). The address and the order of precedence (`--proxy`, `AGENTSFLOW_PROXY`, the table below) are described in the [reference](reference.en.md#proxy). In `--home` mode the settings live in `agentsflow.toml`:
 
 ```toml
 # agentsflow.toml
@@ -314,7 +312,7 @@ proxy = "http://127.0.0.1:8118"   # or "off": this department's agents go withou
 The gateway cannot force an agent to use the proxy: it sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` in the process (with loopback, so the agent's calls to the gateway go direct), and whether the CLI reads them is up to the CLI. Many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; for Tor use an HTTP-to-SOCKS bridge or the CLI's own setting. When a proxy is set but unreachable, the gateway does not connect directly: the request fails with an error and the server log names the proxy (without its password). To check: `agentsflow doctor --live --home DIR`.
 ## Outbound notifications
 
-The gateway can send the same events that go to Telegram to Slack, Discord, Mattermost, ntfy or your own endpoint. Outbound only: there are no incoming webhooks. Formats, retries and checking are described in the [README](../README.en.md#outbound-notifications); here are the `[[notify]]` table and which event arrives when.
+The gateway can send the same events that go to Telegram to Slack, Discord, Mattermost, ntfy or your own endpoint. Outbound only: there are no incoming webhooks. Formats, retries and checking are described in the [reference](reference.en.md#outbound-notifications); here are the `[[notify]]` table and which event arrives when.
 
 ```toml
 # agentsflow.toml, as many tables as you need
@@ -337,24 +335,24 @@ A webhook URL is an access key to your channel. It is printed nowhere: not in th
 | `task_created` | a new task entered the queue (off until named in `events`) |
 | `spend_warning` | a department's spend reached `warn_ratio` of the monthly limit or hit it (off until named in `events`) |
 
-A stop you made yourself (the "Остановить" button on a silent run's card included) and a stop at gateway shutdown send nothing. The text of a stuck reason does not reach the notification, only its kind ("timeout", "budget"). Also kept out: agent replies, diffs, file contents, a task's result, the text of questions and commands.
+A stop you made yourself (the "Stop" button on a silent run's card included) and a stop at gateway shutdown send nothing. The text of a stuck reason does not reach the notification, only its kind ("timeout", "budget"). Also kept out: agent replies, diffs, file contents, a task's result, the text of questions and commands.
 
-Checking: `agentsflow doctor --home DIR --live` sends one test notification per destination and prints, per host, "доставлено (HTTP …)" (delivered) or "не доставлено (…)" (not delivered).
+Checking: `agentsflow doctor --home DIR --live` sends one test notification per destination and prints, per host, "delivered (HTTP …)" or "not delivered (…)".
 
 ## Telegram
 
 | What | How |
 |---|---|
-| A silent run | a "🔇 молчит" ("🔇 silent") card: "Подождать ещё", "Перезапустить шаг", "Остановить" |
-| A comment on GitHub | a "💬 опубликовать комментарий?" ("💬 post the comment?") card: "Опубликовать" ("Post"), "Не нужно" |
+| A silent run | a "🔇 silent" card: "Wait more", "Restart the step", "Stop" |
+| A comment on GitHub | a "💬 post the comment?" card: "Post", "Not needed" |
 | New tasks | any text message |
 | Files for a task | send a file, photo or album with a caption, or in the next message |
-| Files for an answer | tap "✍ Ответить" or "Вернуть с замечанием" and send a file |
-| A task's summary and files | "📖 Читать итог" ("📖 Read the summary") and "📎 Файлы" ("📎 Files") in the card and the notification, `/files` |
+| Files for an answer | tap "✍ Answer" or "Return with a comment" and send a file |
+| A task's summary and files | "📖 Read the summary" and "📎 Files" in the card and the notification, `/files` |
 | Task changes | "🧾 Changes" in the card: files with line counts in the caption and all changes as a `.diff` document. Line comments are available on the page. |
-| Orchestrator questions | the "✍ Ответить" card |
-| New department | the "Создать отдел / В общий" ("Create department / To the common one") card |
-| Acceptance | "Принять", "Ещё круг", "Вернуть с замечанием" |
+| Orchestrator questions | the "✍ Answer" card |
+| New department | the "Create department / To the common one" card |
+| Acceptance | "Accept", "Another round", "Return with a comment" |
 | Board and cards | `/board` |
 | Rules | `/rules` |
 | Spend | `/spend` |
@@ -398,14 +396,14 @@ The reader shows `result.md` and the text files from `artifacts/` page by page r
 - Codex on a subscription does not report cost: without `[prices.codex]` its spend does not count toward the limits.
 - The month in the spend ledger is counted in UTC.
 - The gateway log (`.agentsflow/server.log` and stderr, that is, journalctl on a VPS): task creation, every state change with its spend, department runs, orchestrator decisions and errors, server shutdown and panics. Times in the log are UTC.
-- In this mode the page opens on the "Сцена" ("Scene"). On the left are "Ждёт вас" ("Waiting for you") and the departments with their tasks. In the middle are the agents of the selected task side by side, each with its own feed: the brief or what a colleague passed on, "Думал N с" ("Thought for N s") with its thoughts, "Работал · N команд" ("Worked · N commands") with the commands and their outcome, file edits as cards, replies and the reviewer's verdict. Above the agents is a strip of steps (execution, review, "вернул" ("sent back"), fix, acceptance); on the right is the task card: department, who accepts, budget, time, questions, result, files and actions (accept, another round, return with a note, stop). On a phone the agents switch with tabs.
-- You can write to an agent right in its feed while the task is running. If it is busy, the note arrives right after its current turn: the agent gets it as a separate turn and answers again with it in mind. If it is waiting for its turn, the note goes along with its next step. A note whose turn never came (the task ended or the server restarted) is marked "не дошло" ("not delivered").
-- The "Доска" ("Board") shows tasks in the columns "В очереди" ("Queued"), "В работе" ("In progress"), "Ждёт вас" and "Готово" ("Done"). Dragging a running task to the queue stops it and returns it with a note; a result into "Готово" accepts it (for an external task the page asks again); a finished or stuck task into the queue starts a new round with a note. Direct links: `#task=<id>`, `#board`, `#new`. A finished task opens on the "Итог" ("Summary") tab, like a chat: at the top your request as a bubble on the right with your files, below it the department's answer with tables, under it the files as cards (the summary downloads under the task's title) and the buttons "копировать" ("copy"), "скачать" ("download"), "как работали" ("how they worked"). A finished summary you have not opened yet is highlighted on the left and on the board with a "новое" ("new") mark; the mark clears once the task has stayed open for a couple of seconds (the browser remembers this).
-- Tasks that the orchestrator creates when accepting a result get the files of the accepted task: the owner's attachments, `result.md` and the run's `artifacts/` (without browser logs). The doer finds them in its input data, and the orchestrator sees their list during acceptance. The former "Отделы" ("Departments") tab with rules and schedules opens with the button with squares at the bottom left.
+- In this mode the page opens on the "Scene". On the left are "Waiting for you" and the departments with their tasks. In the middle are the agents of the selected task side by side, each with its own feed: the brief or what a colleague passed on, "Thought for N s" with its thoughts, "Worked · N commands" with the commands and their outcome, file edits as cards, replies and the reviewer's verdict. Above the agents is a strip of steps (execution, review, "sent back", fix, acceptance); on the right is the task card: department, who accepts, budget, time, questions, result, files and actions (accept, another round, return with a note, stop). On a phone the agents switch with tabs.
+- You can write to an agent right in its feed while the task is running. If it is busy, the note arrives right after its current turn: the agent gets it as a separate turn and answers again with it in mind. If it is waiting for its turn, the note goes along with its next step. A note whose turn never came (the task ended or the server restarted) is marked "not delivered".
+- The "Board" shows tasks in the columns "Queued", "In progress", "Waiting for you" and "Done". Dragging a running task to the queue stops it and returns it with a note; a result into "Done" accepts it (for an external task the page asks again); a finished or stuck task into the queue starts a new round with a note. Direct links: `#task=<id>`, `#board`, `#new`. A finished task opens on the "Summary" tab, like a chat: at the top your request as a bubble on the right with your files, below it the department's answer with tables, under it the files as cards (the summary downloads under the task's title) and the buttons "copy", "download", "how they worked". A finished summary you have not opened yet is highlighted on the left and on the board with a "new" mark; the mark clears once the task has stayed open for a couple of seconds (the browser remembers this).
+- Tasks that the orchestrator creates when accepting a result get the files of the accepted task: the owner's attachments, `result.md` and the run's `artifacts/` (without browser logs). The doer finds them in its input data, and the orchestrator sees their list during acceptance. The former "Departments" tab with rules and schedules opens with the button with squares at the bottom left.
 
 ## Sites with a login
 
-A department can log in to sites, for example a Kaspi or 1C:Fresh (1С:Фреш) account:
+A department can log in to sites, for example a Kaspi or 1C:Fresh account:
 
 1. Copy `deploy/sites.example.toml` to `<home>/.agentsflow/sites.toml` and fill in the logins and passwords yourself. Create separate read-only accounts for this: a logged-in agent can click everything the account allows.
 2. Add the line `sites = ["kaspi", "onec"]` at the start of `department.toml`. Such a department has `max_parallel = 1`, the doer is Claude, and the guard is on for all agents.

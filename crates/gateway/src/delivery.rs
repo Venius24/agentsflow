@@ -4,6 +4,7 @@
 //! pushes it from there and opens a draft PR with `gh`. The agent never has
 //! the keys. Merging and taking the draft mark off stay with the owner.
 
+use crate::i18n::{say, sayf};
 use crate::sources::Gh;
 use agentsflow_events::EventRef;
 use anyhow::{Context, Result, bail};
@@ -15,7 +16,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     // Only fetch and push reach GitHub; the rest of the calls stay local.
     crate::proxy::apply_git(&mut command, args);
     let out = crate::sources::output_within(command, crate::sources::CALL_TIMEOUT)
-        .context("git не запустился")?;
+        .context(say("git не запустился", "git did not start"))?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -61,12 +62,26 @@ pub fn open_pr(
     existing_pr: Option<&str>,
 ) -> Result<Opened> {
     // The raw setting, not `remote get-url`: that one expands `insteadOf`.
-    let origin = git(owner_repo, &["config", "--get", "remote.origin.url"])
-        .context("у репозитория нет origin")?;
+    let origin = git(owner_repo, &["config", "--get", "remote.origin.url"]).context(say(
+        "у репозитория нет origin",
+        "the repository has no origin",
+    ))?;
     match origin_slug(&origin) {
         Some(slug) if slug.eq_ignore_ascii_case(repo) => {}
-        Some(slug) => bail!("origin репозитория — {slug}, а отдел привязан к {repo}"),
-        None => bail!("origin репозитория ({origin}) не GitHub-адрес вида owner/name"),
+        Some(slug) => bail!(
+            "{}",
+            sayf!(
+                "origin репозитория — {slug}, а отдел привязан к {repo}",
+                "the repository's origin is {slug}, but the department is bound to {repo}"
+            )
+        ),
+        None => bail!(
+            "{}",
+            sayf!(
+                "origin репозитория ({origin}) не GitHub-адрес вида owner/name",
+                "the repository's origin ({origin}) is not a GitHub address of the form owner/name"
+            )
+        ),
     }
     let branch = format!("agentsflow/{task}");
     // The base may be stale in the owner's clone: look, but do not fail on it.
@@ -87,15 +102,24 @@ pub fn open_pr(
     .unwrap_or_default();
     if let Some(path) = changed.lines().find(|path| runs_in_ci(path)) {
         bail!(
-            "ветка меняет {path}: так в CI попадают секреты репозитория, поэтому сама она не уходит. \
-             Прочитайте дифф и отправьте ветку вручную"
+            "{}",
+            sayf!(
+                "ветка меняет {path}: так в CI попадают секреты репозитория, поэтому сама она не уходит. \
+             Прочитайте дифф и отправьте ветку вручную",
+                "the branch changes {path}: that is how repository secrets leak into CI, so it does not go out by itself. Read the diff and push the branch by hand"
+            )
         );
     }
     let ahead = git(
         owner_repo,
         &["rev-list", "--count", &format!("{remote_base}..{branch}")],
     )
-    .with_context(|| format!("нет ветки {branch} или {remote_base}"))?;
+    .with_context(|| {
+        sayf!(
+            "нет ветки {branch} или {remote_base}",
+            "there is no branch {branch} or {remote_base}"
+        )
+    })?;
     if ahead.trim() == "0" {
         return Ok(Opened::NothingToHandOver);
     }
@@ -104,7 +128,12 @@ pub fn open_pr(
         owner_repo,
         &["push", "-q", "origin", &format!("{branch}:{branch}")],
     )
-    .with_context(|| format!("ветку {branch} не удалось отправить"))?;
+    .with_context(|| {
+        sayf!(
+            "ветку {branch} не удалось отправить",
+            "could not push the branch {branch}"
+        )
+    })?;
     // A task sent back and run again only adds commits to its PR.
     if let Some(url) = existing_pr {
         return Ok(Opened::Pr(url.to_owned()));
@@ -112,7 +141,8 @@ pub fn open_pr(
     let file = owner_repo
         .join(".git")
         .join(format!("agentsflow-pr-{task}.md"));
-    std::fs::write(&file, body).context("не записал текст PR")?;
+    std::fs::write(&file, body)
+        .context(say("не записал текст PR", "could not write the PR text"))?;
     let created = gh.run(&[
         "pr".into(),
         "create".into(),
@@ -135,7 +165,10 @@ pub fn open_pr(
         .rev()
         .map(str::trim)
         .find(|line| line.starts_with("https://"))
-        .context("gh не вернул адрес PR")?;
+        .context(say(
+            "gh не вернул адрес PR",
+            "gh did not return the PR address",
+        ))?;
     Ok(Opened::Pr(url.to_owned()))
 }
 
@@ -184,8 +217,9 @@ pub fn pr_body(task: &str, title: &str, result: &str, spent: &str) -> String {
     if result.chars().count() > 6000 {
         result = result.chars().take(6000).collect::<String>() + "…";
     }
-    format!(
-        "{result}\n\n---\nЗадача agentsflow `{task}`: {title}\nПотрачено: {spent}\nЧерновик: смотрит и вливает хозяин.\n"
+    sayf!(
+        "{result}\n\n---\nЗадача agentsflow `{task}`: {title}\nПотрачено: {spent}\nЧерновик: смотрит и вливает хозяин.\n",
+        "{result}\n\n---\nagentsflow task `{task}`: {title}\nSpent: {spent}\nDraft: the owner reviews and merges it.\n"
     )
 }
 
@@ -196,7 +230,7 @@ pub fn comment_text(result: &str, pr: Option<&str>, spent: &str) -> String {
         .lines()
         .map(|line| line.trim().trim_start_matches('#').trim())
         .find(|line| !line.is_empty())
-        .unwrap_or("готово");
+        .unwrap_or(say("готово", "done"));
     let mut first: String = first
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -204,21 +238,28 @@ pub fn comment_text(result: &str, pr: Option<&str>, spent: &str) -> String {
         .collect();
     // No mention may ping a stranger.
     first = first.replace('@', "@\u{200b}");
-    let mut text = format!("Итог: {first}");
+    let mut text = sayf!("Итог: {first}", "Outcome: {first}");
     if let Some(pr) = pr {
         text.push_str(&format!("\nPR: {pr}"));
     }
-    text.push_str(&format!("\nРасход: {spent}"));
+    text.push_str(&sayf!("\nРасход: {spent}", "\nSpend: {spent}"));
     text
 }
 
 /// Writes the closing comment on the issue or pull request of the event.
 pub fn post_comment(gh: &dyn Gh, event: &EventRef, text: &str, dir: &Path) -> Result<()> {
     let Some(number) = event.number else {
-        bail!("у события нет номера, комментировать некуда");
+        bail!(
+            "{}",
+            sayf!(
+                "у события нет номера, комментировать некуда",
+                "the event has no number, there is nowhere to comment"
+            )
+        );
     };
     let file = dir.join("comment.md");
-    std::fs::write(&file, text).context("не записал комментарий")?;
+    std::fs::write(&file, text)
+        .context(say("не записал комментарий", "could not write the comment"))?;
     let result = gh.run(&[
         if event.is_pr { "pr" } else { "issue" }.into(),
         "comment".into(),

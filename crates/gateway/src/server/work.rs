@@ -1,6 +1,7 @@
 //! Routes of `serve --home`: departments, department tasks, runs, spending.
 
 use super::*;
+use crate::i18n::{say, sayf};
 use crate::runs::{NewWork, Runs};
 use crate::telegram::files::{TaskFiles, safe_name, unique_name};
 use agentsflow_events::Risk;
@@ -10,7 +11,7 @@ use std::path::Path;
 fn no_home() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(json!({"error":"доступно только в режиме serve --home"})),
+        Json(json!({"error":say("доступно только в режиме serve --home", "available only in serve --home mode")})),
     )
         .into_response()
 }
@@ -110,7 +111,7 @@ pub(super) async fn create_work(
     if input.text.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error":"пустая задача"})),
+            Json(json!({"error":say("пустая задача", "empty task")})),
         )
             .into_response();
     }
@@ -148,9 +149,12 @@ pub(super) async fn stop_task(
         Json(json!({"ok":true})).into_response()
     } else {
         let error = if runs.command_queue_full() {
-            "Очередь команд заполнена. Повторите позже."
+            say(
+                "Очередь команд заполнена. Повторите позже.",
+                "The command queue is full. Try again later.",
+            )
         } else {
-            "задача не выполняется"
+            say("задача не выполняется", "the task is not running")
         };
         (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response()
     }
@@ -176,16 +180,25 @@ pub(super) async fn supervise_task(
             "publish" => runs.publish_comment(&id),
             "drop" => runs.drop_comment(&id),
             _ => {
-                return bad_request("действие: wait, restart, stop, publish или drop".into());
+                return bad_request(
+                    say(
+                        "действие: wait, restart, stop, publish или drop",
+                        "action: wait, restart, stop, publish or drop",
+                    )
+                    .into(),
+                );
             }
         };
     if done {
         Json(json!({"ok":true})).into_response()
     } else if known {
         let error = if runs.command_queue_full() {
-            "Очередь команд заполнена. Повторите позже."
+            say(
+                "Очередь команд заполнена. Повторите позже.",
+                "The command queue is full. Try again later.",
+            )
         } else {
-            "запуск уже не идёт"
+            say("запуск уже не идёт", "the run is no longer in progress")
         };
         (StatusCode::CONFLICT, Json(json!({"error":error}))).into_response()
     } else {
@@ -224,7 +237,7 @@ pub(super) async fn task_result(
     let Some(path) = task.work.and_then(|work| work.result_path) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error":"результата нет"})),
+            Json(json!({"error":say("результата нет", "there is no result")})),
         )
             .into_response();
     };
@@ -239,7 +252,7 @@ pub(super) async fn task_result(
     if !inside {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error":"результата нет"})),
+            Json(json!({"error":say("результата нет", "there is no result")})),
         )
             .into_response();
     }
@@ -247,7 +260,7 @@ pub(super) async fn task_result(
         Ok(text) => Json(json!({"path":path,"text":text})).into_response(),
         Err(_) => (
             StatusCode::NOT_FOUND,
-            Json(json!({"error":"результата нет"})),
+            Json(json!({"error":say("результата нет", "there is no result")})),
         )
             .into_response(),
     }
@@ -275,7 +288,9 @@ pub(super) async fn task_diff(
         Ok(diff) => Json(diff).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":"не удалось собрать правки"})),
+            Json(
+                json!({"error":say("не удалось собрать правки", "could not collect the changes")}),
+            ),
         )
             .into_response(),
     }
@@ -338,7 +353,7 @@ pub(super) async fn set_mentor(
     let root = runs.home().root.clone();
     match crate::mentor::save(&root, &body.preset) {
         Ok(()) => {
-            crate::diag::diag("INFO", &format!("наставник: {}", body.preset));
+            crate::diag::diag("INFO", &sayf!("наставник: {}", "mentor: {}", body.preset));
             Json(mentor_state(&root)).into_response()
         }
         Err(error) => (
@@ -520,7 +535,11 @@ pub(super) async fn schedule_action(
             .pause_schedule(&key, false)
             .map(|()| json!({"ok": true})),
         "run" => runs.run_schedule(&key).map(|task| json!({"task": task})),
-        _ => Err("действие: pause, resume или run".into()),
+        _ => Err(say(
+            "действие: pause, resume или run",
+            "action: pause, resume or run",
+        )
+        .into()),
     };
     match result {
         Ok(body) => Json(body).into_response(),
@@ -616,7 +635,7 @@ pub(super) async fn upload(
         Err(response) => return *response,
     };
     if body.is_empty() {
-        return bad_request("пустой файл".into());
+        return bad_request(say("пустой файл", "empty file").into());
     }
     let batch = match query.batch {
         Some(batch) if valid_batch(&batch) => batch,
@@ -625,7 +644,13 @@ pub(super) async fn upload(
     };
     let dir = runs.inbox_dir().join(&batch);
     if std::fs::create_dir_all(&dir).is_err() {
-        return bad_request("не удалось создать папку входящих".into());
+        return bad_request(
+            say(
+                "не удалось создать папку входящих",
+                "could not create the inbox folder",
+            )
+            .into(),
+        );
     }
     let mut taken: HashSet<String> = std::fs::read_dir(&dir)
         .into_iter()
@@ -634,7 +659,10 @@ pub(super) async fn upload(
         .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
         .collect();
     if taken.len() >= MAX_FILES {
-        return bad_request(format!("не больше {MAX_FILES} файлов за раз"));
+        return bad_request(sayf!(
+            "не больше {MAX_FILES} файлов за раз",
+            "no more than {MAX_FILES} files at a time"
+        ));
     }
     let name = unique_name(safe_name(&query.name), &mut taken);
     let path = dir.join(&name);
@@ -650,7 +678,10 @@ pub(super) async fn upload(
     };
     if written.await.is_err() {
         let _ = std::fs::remove_file(&path);
-        return bad_request(format!("не удалось сохранить «{name}»"));
+        return bad_request(sayf!(
+            "не удалось сохранить «{name}»",
+            "could not save “{name}”"
+        ));
     }
     let root = runs.home().root.clone();
     Json(json!({
@@ -669,14 +700,17 @@ fn inbox_files(runs: &Runs, files: &[String]) -> Result<Vec<String>, String> {
 
 fn check_inbox(root: &Path, inbox: &Path, files: &[String]) -> Result<Vec<String>, String> {
     if files.len() > MAX_FILES {
-        return Err(format!("не больше {MAX_FILES} файлов за раз"));
+        return Err(sayf!(
+            "не больше {MAX_FILES} файлов за раз",
+            "no more than {MAX_FILES} files at a time"
+        ));
     }
     if files.is_empty() {
         return Ok(Vec::new());
     }
     let inbox = inbox
         .canonicalize()
-        .map_err(|_| "входящих пока нет".to_owned())?;
+        .map_err(|_| say("входящих пока нет", "there is no inbox yet").to_owned())?;
     files
         .iter()
         .map(|file| {
@@ -688,7 +722,10 @@ fn check_inbox(root: &Path, inbox: &Path, files: &[String]) -> Result<Vec<String
             if plain && inside {
                 Ok(file.replace('\\', "/"))
             } else {
-                Err(format!("файла нет во входящих: {file}"))
+                Err(sayf!(
+                    "файла нет во входящих: {file}",
+                    "the file is not in the inbox: {file}"
+                ))
             }
         })
         .collect()
@@ -715,7 +752,7 @@ pub(super) async fn attach(
     };
     let files = match inbox_files(runs, &input.files) {
         Ok(files) if !files.is_empty() => files,
-        Ok(_) => return bad_request("файлов нет".into()),
+        Ok(_) => return bad_request(say("файлов нет", "there are no files").into()),
         Err(error) => return bad_request(error),
     };
     match runs.attach(&id, files) {
@@ -868,7 +905,13 @@ pub(super) async fn download(
         Ok(runs) => runs,
         Err(response) => return *response,
     };
-    let missing = || (StatusCode::NOT_FOUND, Json(json!({"error":"файла нет"}))).into_response();
+    let missing = || {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":say("файла нет", "there is no such file")})),
+        )
+            .into_response()
+    };
     let Some(file) = task_files(runs, &id)
         .into_iter()
         .flatten()

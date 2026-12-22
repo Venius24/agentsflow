@@ -35,7 +35,7 @@ codex login     # for a way to sign in without a browser, see codex login --help
 
 ```sh
 curl https://sh.rustup.rs -sSf | sh -s -- -y && . ~/.cargo/env
-git clone <your agentsflow repository> ~/agentsflow
+git clone https://github.com/Venius24/agentsflow ~/agentsflow
 cd ~/agentsflow && cargo build --release
 sudo install target/release/agentsflow /usr/local/bin/   # as a user with sudo
 agentsflow doctor --live
@@ -43,7 +43,7 @@ agentsflow doctor --live
 
 `doctor --live` gives each CLI a short task and shows that the sign-in and the output format are fine.
 
-If you prefer not to compile on the server, you can install a release binary instead of building: the [install script](../README.en.md#install) (as `agentsflow`, to `~/.local/bin`) or the Linux archive from the releases page. The service file below expects the binary in `/usr/local/bin/agentsflow`, so either copy it there with `sudo install`, or change `ExecStart` in the unit.
+If you prefer not to compile on the server, you can install a release binary instead of building: the [install script](reference.en.md#install) (as `agentsflow`, to `~/.local/bin`) or the Linux archive from the releases page. The service file below expects the binary in `/usr/local/bin/agentsflow`, so either copy it there with `sudo install`, or change `ExecStart` in the unit.
 
 ## 4. The home
 
@@ -71,19 +71,19 @@ journalctl -u agentsflow -f
 
 The bot answers only the users in `AGENTSFLOW_TELEGRAM_USERS`. Write `/help` to it, then a task as text.
 
-If the server cannot reach Telegram or a model API, add the line `AGENTSFLOW_PROXY=socks5h://127.0.0.1:9050` to `/etc/agentsflow.env` (Tor on the server itself; `tor` means the same) or the address of your HTTP proxy, or set `[proxy]` in the home's `agentsflow.toml`. The `agentsflow-watch` service reads the same file, so its Telegram messages go through the proxy too. The agent CLIs need the proxy as well, but the gateway only passes them environment variables: see the [README](../README.en.md#proxy) about Node-based CLIs that do not understand `socks5://` and about an unreachable proxy not being bypassed. To check from the server: `agentsflow doctor --live`.
+If the server cannot reach Telegram or a model API, add the line `AGENTSFLOW_PROXY=socks5h://127.0.0.1:9050` to `/etc/agentsflow.env` (Tor on the server itself; `tor` means the same) or the address of your HTTP proxy, or set `[proxy]` in the home's `agentsflow.toml`. The `agentsflow-watch` service reads the same file, so its Telegram messages go through the proxy too. The agent CLIs need the proxy as well, but the gateway only passes them environment variables: see the [reference](reference.en.md#proxy) about Node-based CLIs that do not understand `socks5://` and about an unreachable proxy not being bypassed. To check from the server: `agentsflow doctor --live`.
 
 The watchdog is a separate service that asks the gateway "are you alive?" once a minute, writes to you in Telegram if it goes silent, and terminates a hung process so that systemd brings up a new one. It takes the bot token and your ID from the same `/etc/agentsflow.env`:
 
 ```sh
 sudo cp ~/agentsflow/deploy/agentsflow-watch.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now agentsflow-watch
-agentsflow watch --home ~/home --once   # setup check: "шлюз отвечает" ("the gateway answers")
+agentsflow watch --home ~/home --once   # setup check: "the gateway answers"
 ```
 
 Details and the `[watch]` settings are in [departments.en.md](departments.en.md#gateway-watchdog).
 
-Stopping (`systemctl stop`) sends SIGINT: running tasks are stopped and marked "застряла: сервер остановлен" ("stuck: server stopped"), and after the start you can continue them with the "Ещё круг" ("Another round") button. Tasks cut off by a crash are marked "сервер перезапущен" ("server restarted") at startup.
+Stopping (`systemctl stop`) sends SIGINT: running tasks are stopped and marked "stuck: server stopped", and after the start you can continue them with the "Another round" button. Tasks cut off by a crash are marked "server restarted" at startup.
 
 ## 6. The page
 

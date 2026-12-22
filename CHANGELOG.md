@@ -8,8 +8,11 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 
+- English everywhere. The bot, the console, the gateway's notices and the instructions for the agents used to be mostly Russian; now they follow the system language (Russian if the system lists it, English otherwise) or `AGENTSFLOW_LANG`. `home init` and `team init` write their files in that language.
 - Proxy for what the gateway sends out and starts: HTTP, HTTPS, SOCKS5 and Tor (`tor` is `socks5h://127.0.0.1:9050`). Set with `--proxy URL` (on `serve`, `flow`, `watch`, `doctor`, `claude`, `codex`), `AGENTSFLOW_PROXY` or `[proxy]` in `agentsflow.toml` (`url`, `telegram`, `github`, `agents`, `no_proxy`). It carries the bot's Telegram traffic and file transfers, the watcher's messages (not its local alive check), `gh` and the network `git` calls, and sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (with loopback) for Claude, Codex and ACP agents. A department can have its own `proxy = "..."` or `proxy = "off"` in `department.toml`.
 - The proxy address may hold a login and password, which are masked everywhere: log, errors, `/api/state`, `doctor`, Telegram and `Debug` output. `/api/state` has a `proxy` object, the page and the bot's "Team" screen show a proxy line, `home check` validates the settings, and `agentsflow doctor` reports the proxy, with `--live` whether its port accepts connections and whether Telegram answers through it.
 - A configured proxy that does not answer is never bypassed: the request fails and the log names the (masked) proxy. The gateway cannot make an agent CLI use a proxy, and many Node-based CLIs ignore `socks5://` in `HTTPS_PROXY`; see the README.
@@ -17,11 +20,20 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 - `on_restart = "resume" | "notify"` in a department's `[limits]`. A step that already did something outward, a second cut-off of the same step, or `notify` waits for the owner with the three choices of a silent run (wait, restart the step, stop). A journal that cannot be read is moved aside as `state.broken.json` and the task goes to the owner.
 - A graceful stop (Ctrl+C, service stop) keeps the journal, so a planned restart continues the runs too.
 - `home check` warns about a `live = true` department that continues runs by itself after a restart.
+- Outbound notifications: `[[notify]]` tables in `agentsflow.toml` and the repeated `serve --notify URL` flag send the events Telegram reports to the owner (`needs_owner`, `result`, `stuck`, `error`, and optionally `task_created`, `spend_warning`) to Slack, Discord, Mattermost, ntfy or a JSON endpoint, with `events` and `departments` filters and an optional `X-Agentsflow-Signature: sha256=…` HMAC header (`secret_env`). Notifications carry no agent output, diffs, file contents or command text, and mentions are defused per format. The webhook URL is a credential: it can be read from an environment variable (`url_env`) and is never printed (host only) in the log, errors, `/api/state`, `doctor` or `home check`. Delivery runs in the background per destination with a bounded queue, a 10 s timeout and up to three tries for network errors, 5xx and 429. `doctor --home DIR --live` sends one test notification per destination, `home check` validates the table, and `/api/state` shows `notify: [{host, format, events}]`.
+- A daily reminder about tasks that wait for the owner.
+
+### Fixed
+
+- `agentsflow doctor` on Windows found the shell script that npm puts next to `gemini.cmd` and `opencode.cmd` and reported that it could not start; it now picks the `.cmd` file.
+- A bot message is not lost or repeated when the gateway restarts, and notices already delivered to Telegram are not sent again.
+- A failure to write the board or a run journal is reported to the owner instead of passing unnoticed; the journal write is retried first.
 
 ### Changed
 
+- The default language is no longer always Russian: on a system without Russian the bot and the console switch to English. Set `AGENTSFLOW_LANG=ru` to keep Russian.
+- The README is now a short introduction in English; the full reference moved to `docs/reference.md` and `docs/reference.en.md`.
 - After a restart the owner gets one message about all interrupted runs (continued and waiting for a decision) instead of one per run.
-- Outbound notifications: `[[notify]]` tables in `agentsflow.toml` and the repeated `serve --notify URL` flag send the events Telegram reports to the owner (`needs_owner`, `result`, `stuck`, `error`, and optionally `task_created`, `spend_warning`) to Slack, Discord, Mattermost, ntfy or a JSON endpoint, with `events` and `departments` filters and an optional `X-Agentsflow-Signature: sha256=…` HMAC header (`secret_env`). Notifications carry no agent output, diffs, file contents or command text, and mentions are defused per format. The webhook URL is a credential: it can be read from an environment variable (`url_env`) and is never printed (host only) in the log, errors, `/api/state`, `doctor` or `home check`. Delivery runs in the background per destination with a bounded queue, a 10 s timeout and up to three tries for network errors, 5xx and 429. `doctor --home DIR --live` sends one test notification per destination, `home check` validates the table, and `/api/state` shows `notify: [{host, format, events}]`.
 
 ## [0.1.0] - 2026-11-16
 
@@ -89,5 +101,6 @@ Everything in 0.1.0 is the history up to the first release, summarized from the 
 - In departments mode the page always opens on the "Сцена".
 - In departments mode the classic views left the page. The "Сцена" gained "Входящие" ("Inbox": orchestrator replies, task results and notices, with a reply to the orchestrator) and "Отделы и правила" ("Departments and rules": rule proposals, departments with spend and limits, schedules, recent rules, export). Add `?classic=1` to the address to bring back the classic button.
 
-[Unreleased]: https://github.com/Venius24/agentsflow/compare/v0.1.0...master
+[Unreleased]: https://github.com/Venius24/agentsflow/compare/v0.2.0...master
+[0.2.0]: https://github.com/Venius24/agentsflow/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Venius24/agentsflow/releases/tag/v0.1.0

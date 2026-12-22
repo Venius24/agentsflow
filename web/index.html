@@ -994,6 +994,7 @@ const urlLanguage = new URLSearchParams(location.search).get("lang");
 const language = urlLanguage === "ru" || urlLanguage === "en" ? urlLanguage : savedLanguage === "ru" || savedLanguage === "en" ? savedLanguage : /^ru\b/i.test(navigator.language || "") ? "ru" : "en";
 document.documentElement.lang = language;
 const translations = {
+  "Разбери приложенные файлы.": "Look through the attached files.",
   " · весь файл": " · whole file",
   " (удалённая строка)": " (deleted line)",
   " · строка без номера": " · unnumbered line",
@@ -4325,7 +4326,7 @@ function scNew() {
     const files = att.paths();
     if (!ta.value.trim() && !files.length) { ta.focus(); return; }
     send.disabled = true; status.className = "sc-hint"; status.textContent = "";
-    try { await post("/api/orchestrator", { text: ta.value.trim() || "Разбери приложенные файлы.", files }); ta.value = ""; att.clear(); status.textContent = t("Принято. Задачи появятся слева, ответ придёт во «Входящие» и в Telegram."); }
+    try { await post("/api/orchestrator", { text: ta.value.trim() || t("Разбери приложенные файлы."), files }); ta.value = ""; att.clear(); status.textContent = t("Принято. Задачи появятся слева, ответ придёт во «Входящие» и в Telegram."); }
     catch (err) { status.className = "sc-hint sc-bad"; status.textContent = t("Ошибка: ") + err.message; }
     finally { send.disabled = false; }
   };

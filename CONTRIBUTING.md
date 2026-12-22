@@ -2,7 +2,7 @@
 
 Thanks for wanting to help. agentsflow is a small Rust gateway with a single-file web page, so the rules below are short. Please read them before you open a pull request.
 
-The project documentation is available in two languages: [English](README.en.md) and [Russian](README.md). The product interface (the web page and the Telegram bot) is in Russian for now.
+The project documentation is available in two languages: [English](README.md) and [Russian](README.ru.md). So is the product interface (the web page, the Telegram bot and the console).
 
 ## What you need
 
@@ -20,7 +20,7 @@ cargo build --release          # binary: target/release/agentsflow
 cargo run -p agentsflow-gateway -- serve --cwd path/to/project
 ```
 
-`agentsflow doctor` checks that `git`, `claude` and `codex` are found. The repository layout is described in the "Development" section of the [README](README.en.md#development).
+`agentsflow doctor` checks that `git`, `claude` and `codex` are found. The repository layout is described in the "Development" section of the [reference](docs/reference.en.md#development).
 
 ## The checks
 
@@ -33,7 +33,7 @@ cargo test --workspace
 node -e "const s=require('fs').readFileSync('web/index.html','utf8');new Function(s.match(/<script>([\s\S]*)<\/script>/)[1])"
 ```
 
-The first three are the checks from the README "Development" section; the fourth checks that the page script parses (CI runs it too). The README also lists the live tests, which need real `claude` and `codex`:
+The first three are the checks from the "Development" section of the reference; the fourth checks that the page script parses (CI runs it too). There are also the live tests, which need real `claude` and `codex`:
 
 ```sh
 cargo test -p agentsflow-adapters -- --ignored
@@ -54,12 +54,12 @@ CI has no real CLIs, so run the live tests yourself when you change an adapter, 
 - Keep light and dark themes working, keep it usable from about 900 px wide up to wide monitors, and keep old event journals rendering.
 - **Same capabilities in the Telegram bot.** Everything available on the web page must also be available in the bot, under the same names.
 
-## Rules for the interface text (Russian UI copy)
+## Rules for the interface text
 
-- All text the user sees in the web page and in the Telegram bot is in Russian: short, plain, no jargon. Do not add English labels to the interface.
+- Every text the user sees exists in Russian and in English: short, plain, no jargon. On the page write the Russian text inside `t()` and add its English twin to the dictionary in `web/index.html`; in the gateway use `say(ru, en)` or `sayf!(ru, en, ...)` from `crates/gateway/src/i18n.rs`. If you do not write Russian, put the English text in both places and say so in the pull request.
 - Use the existing terms (агент, команда, задача, карточка, запрос разрешения, опасная команда, режим доступа, оркестратор, почта, тред, workflow) and the same word for the same thing on the page and in the bot.
 - State is never shown by color alone: add text or an icon.
-- Code, comments, commit messages, issues and documentation can be in English. If you change a Russian document, change its English twin in the same pull request (`README.md` and `README.en.md`, `docs/departments.md` and `docs/departments.en.md`, `docs/vps.md` and `docs/vps.en.md`), or say in the pull request that the translation is still to do.
+- Code, comments, commit messages, issues and documentation can be in English. If you change a Russian document, change its English twin in the same pull request (`README.ru.md` and `README.md`, `docs/reference.md` and `docs/reference.en.md`, `docs/departments.md` and `docs/departments.en.md`, `docs/vps.md` and `docs/vps.en.md`), or say in the pull request that the translation is still to do.
 
 ## No secrets in logs
 

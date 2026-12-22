@@ -5,6 +5,7 @@
 //! The owner switches it on and off and picks the model; the choice lives in
 //! `.agentsflow/mentor.json` and applies to runs started after the change.
 
+use crate::i18n::{say, sayf};
 use crate::team::{AccessMode, Member, MemberSandbox, Team};
 use crate::workflow::{Spec, Step, StepMode};
 use agentsflow_events::{AgentId, AgentKind};
@@ -43,7 +44,9 @@ pub const PRESETS: [Preset; 3] = [
     },
 ];
 
-pub const TITLE: &str = "наставник";
+pub fn title() -> &'static str {
+    say("наставник", "mentor")
+}
 const BRIEF_STEP: &str = "mentor_brief";
 const REVIEW_STEP: &str = "mentor_review";
 const FIX_STEP: &str = "mentor_fix";
@@ -67,7 +70,10 @@ pub fn load(home: &Path) -> Option<&'static Preset> {
 /// Saves the choice; `off` switches the mentor off.
 pub fn save(home: &Path, id: &str) -> Result<()> {
     if id != OFF && preset(id).is_none() {
-        bail!("нет такого наставника: {id}");
+        bail!(
+            "{}",
+            sayf!("нет такого наставника: {id}", "no such mentor: {id}")
+        );
     }
     let path = file(home);
     if let Some(dir) = path.parent() {
@@ -125,7 +131,7 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
             member.command = None;
             member.model = Some(preset.model.into());
             member.effort = Some(preset.effort.into());
-            member.title = TITLE.into();
+            member.title = title().into();
             if member.sandbox.is_none() {
                 member.sandbox = Some(MemberSandbox::ReadOnly);
             }
@@ -145,7 +151,7 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
                 mode: Some(AccessMode::Smart),
                 sandbox: Some(MemberSandbox::ReadOnly),
                 guard: true,
-                title: TITLE.into(),
+                title: title().into(),
                 roles: vec!["mentor".into()],
                 lead: false,
                 sites: Vec::new(),
@@ -171,7 +177,7 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
         let mut review = step(
             REVIEW_STEP,
             mentor.as_str(),
-            format!(
+            sayf!(
                 "Результат исполнителя:\n{{prev.output}}\n\n\
                  Ты наставник и проверяешь работу по своей постановке и по замыслу хозяина. \
                  Файлы не создавай и не меняй, замечания пиши в ответе. Посмотри result.md и \
@@ -181,7 +187,8 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
                  проверке смотри, исправлено ли сказанное раньше, и не добавляй новых \
                  требований без новой ошибки по существу. Ошибок по существу нет — последней \
                  строкой напиши ровно {APPROVED}. Иначе объясни исполнителю, что исправить и \
-                 почему: он слабее тебя и замысла целиком не видит."
+                 почему: он слабее тебя и замысла целиком не видит.",
+                "The doer's result:\n{{prev.output}}\n\nYou are the mentor and you check the work against your own brief and the owner's intent. Do not create or change files, write your comments in the answer. Look at result.md and at what the doer changed, and run the checks yourself. Return the work only for errors of substance: the intent is not met, wrong facts or logic, part of the task is not done, a department rule is broken. List minor points briefly. On a repeat check see whether what was said before is fixed, and do not add new demands without a new error of substance. If there are no errors of substance, write exactly {APPROVED} as the last line. Otherwise explain to the doer what to fix and why: it is weaker than you and does not see the whole intent."
             ),
             max_loops,
         );
@@ -191,8 +198,9 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
         let mut fix = step(
             FIX_STEP,
             &doer,
-            format!(
-                "Замечания наставника:\n{{{REVIEW_STEP}.output}}\n\nИсправь и обнови result.md."
+            sayf!(
+                "Замечания наставника:\n{{{REVIEW_STEP}.output}}\n\nИсправь и обнови result.md.",
+                "The mentor's comments:\n{{{REVIEW_STEP}.output}}\n\nFix them and update result.md."
             ),
             max_loops,
         );
@@ -201,16 +209,16 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
         spec.step.push(fix);
     }
     if first == 0 {
-        spec.step[0].prompt.push_str(&format!(
+        spec.step[0].prompt.push_str(&sayf!(
             "\n\nПостановка наставника (он держит замысел задачи и потом проверит результат; \
-             расходится с текстом выше — верь постановке):\n{{{BRIEF_STEP}.output}}"
+             расходится с текстом выше — верь постановке):\n{{{BRIEF_STEP}.output}}", "\n\nThe mentor's brief (the mentor holds the intent of the task and will check the result; where it differs from the text above, trust the brief):\n{{{BRIEF_STEP}.output}}"
         ));
         spec.step.insert(
             0,
             step(
                 BRIEF_STEP,
                 mentor.as_str(),
-                "{brief}\n\n\
+                say("{brief}\n\n\
                  Ты наставник. Сам задачу не делай и файлы не меняй: делает исполнитель, модель \
                  слабее тебя, он увидит задачу выше и твой ответ. Твоё дело — понять замысел \
                  хозяина и передать его так, чтобы исполнитель не угадывал.\n\
@@ -220,7 +228,7 @@ pub fn apply(team: &mut Team, spec: &mut Spec, preset: &Preset, max_loops: usize
                  сделать и где, чего не трогать, где легко ошибиться, по чему ты будешь \
                  проверять результат. Коротко и конкретно, без работы целиком.\n\
                  3. Без ответа хозяина придётся угадывать — перечисли вопросы и скажи \
-                 исполнителю записать их в questions.md и остановиться."
+                 исполнителю записать их в questions.md и остановиться.", "{brief}\n\nYou are the mentor. Do not do the task yourself and do not change files: that is the job of the doer, a model weaker than you, which will see the task above and your answer. Your job is to understand the owner's intent and pass it on so that the doer does not have to guess.\n1. Look into it: read the rules, the memory and the relevant repository files, and check the facts the task relies on.\n2. Write the brief: what the owner really wants and why, what exactly to do and where, what to leave alone, where it is easy to go wrong, and what you will check the result against. Short and concrete, without doing the whole job.\n3. If guessing is unavoidable without the owner's answer, list the questions and tell the doer to write them to questions.md and stop.")
                     .to_owned(),
                 max_loops,
             ),

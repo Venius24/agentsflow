@@ -2,6 +2,7 @@
 //! sessions in `departments/<id>/runs/<task>/`, executes the department
 //! workflow and is stopped by loops, time, budget or the owner.
 
+use crate::i18n::{say, sayf};
 use crate::{
     brief, delivery,
     department::{Delivery, Department, OnStall, RunKind},
@@ -164,7 +165,13 @@ fn site_tools(
     match crate::sites::access(home, id, &member.sites, run_dir) {
         Ok(tools) => Some(tools),
         Err(error) => {
-            crate::diag::diag("WARN", &format!("инструменты входа {id}: {error:#}"));
+            crate::diag::diag(
+                "WARN",
+                &sayf!(
+                    "инструменты входа {id}: {error:#}",
+                    "sign-in tools {id}: {error:#}"
+                ),
+            );
             None
         }
     }
@@ -261,25 +268,52 @@ struct Interrupted {
 /// cannot be read or trusted sends the task to the owner.
 fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered {
     let run_dir = dept.run_dir(&task.id);
-    let restarted = "сервер перезапущен".to_owned();
+    let restarted = say("сервер перезапущен", "the server restarted").to_owned();
     let mut state = match crate::runstate::load(&run_dir) {
         Ok(Some(state)) if state.task == task.id && !state.checkpoint.step.is_empty() => state,
         Ok(Some(_)) => {
-            crate::server_diag!("журнал запуска задачи {} не подходит к ней", task.id);
+            crate::server_diag!(
+                "{}",
+                sayf!(
+                    "журнал запуска задачи {} не подходит к ней",
+                    "the run journal of task {} does not match it",
+                    task.id
+                )
+            );
             let _ = crate::runstate::set_aside(&run_dir);
             return Recovered::Stuck {
-                reason: format!("{restarted}, журнал запуска не подходит к задаче"),
+                reason: sayf!(
+                    "{restarted}, журнал запуска не подходит к задаче",
+                    "{restarted}, the run journal does not match the task"
+                ),
             };
         }
         // A run of an older server: there is nothing to continue from.
         Ok(None) => return Recovered::Stuck { reason: restarted },
         Err(error) => {
-            crate::server_diag!("журнал запуска задачи {} не прочитан: {error}", task.id);
+            crate::server_diag!(
+                "{}",
+                sayf!(
+                    "журнал запуска задачи {} не прочитан: {error}",
+                    "the run journal of task {} could not be read: {error}",
+                    task.id
+                )
+            );
             if let Err(error) = crate::runstate::set_aside(&run_dir) {
-                crate::server_diag!("журнал запуска задачи {} не убран: {error}", task.id);
+                crate::server_diag!(
+                    "{}",
+                    sayf!(
+                        "журнал запуска задачи {} не убран: {error}",
+                        "the run journal of task {} was not removed: {error}",
+                        task.id
+                    )
+                );
             }
             return Recovered::Stuck {
-                reason: format!("{restarted}, журнал запуска не прочитан ({error})"),
+                reason: sayf!(
+                    "{restarted}, журнал запуска не прочитан ({error})",
+                    "{restarted}, the run journal could not be read ({error})"
+                ),
             };
         }
     };
@@ -290,10 +324,17 @@ fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered
     };
     let budget = work.budget_usd.unwrap_or(dept.limits.task_usd);
     if work.cost_usd.max(state.usd) >= budget {
-        return give_up(format!("превышен бюджет задачи ${budget:.2}"));
+        return give_up(sayf!(
+            "превышен бюджет задачи ${budget:.2}",
+            "task budget of ${budget:.2} exceeded"
+        ));
     }
     if state.active_ms >= dept.limits.timeout_mins.saturating_mul(60_000) {
-        return give_up(format!("вышло время ({} мин)", dept.limits.timeout_mins));
+        return give_up(sayf!(
+            "вышло время ({} мин)",
+            "time ran out ({} min)",
+            dept.limits.timeout_mins
+        ));
     }
     let kind = dept.run_kind(work.small, work.fallback);
     let mentor = state.mentor.as_deref().and_then(crate::mentor::preset);
@@ -304,8 +345,9 @@ fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered
                 && plan.spec.step.iter().map(|s| &s.id).eq(state.steps.iter())
         });
     if !same {
-        return give_up(format!(
-            "{restarted}, а workflow отдела с тех пор изменился: продолжить с шага {step} нельзя"
+        return give_up(sayf!(
+            "{restarted}, а workflow отдела с тех пор изменился: продолжить с шага {step} нельзя",
+            "{restarted}, and the department's workflow has changed since: it cannot continue from step {step}"
         ));
     }
     if !state.graceful {
@@ -313,11 +355,20 @@ fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered
     }
     state.graceful = false;
     let why = if dept.limits.on_restart == crate::department::OnRestart::Notify {
-        Some("отдел просит спрашивать (on_restart = \"notify\")")
+        Some(say(
+            "отдел просит спрашивать (on_restart = \"notify\")",
+            "the department asks to be consulted (on_restart = \"notify\")",
+        ))
     } else if state.outward {
-        Some("на этом шаге уже было действие наружу")
+        Some(say(
+            "на этом шаге уже было действие наружу",
+            "this step had already done something outside",
+        ))
     } else if state.interruptions >= 2 {
-        Some("перезапуск обрывает этот шаг уже второй раз")
+        Some(say(
+            "перезапуск обрывает этот шаг уже второй раз",
+            "a restart cuts this step off for the second time",
+        ))
     } else {
         None
     };
@@ -327,9 +378,19 @@ fn recover(dept: &Department, task: &TaskSnapshot, work: &WorkInfo) -> Recovered
         crate::runstate::Pending::Auto
     });
     if let Err(error) = crate::runstate::save(&run_dir, &state) {
-        crate::server_diag!("журнал запуска задачи {} не записан: {error}", task.id);
+        crate::server_diag!(
+            "{}",
+            sayf!(
+                "журнал запуска задачи {} не записан: {error}",
+                "the run journal of task {} was not written: {error}",
+                task.id
+            )
+        );
         return Recovered::Stuck {
-            reason: format!("{restarted}, журнал запуска не записан ({error})"),
+            reason: sayf!(
+                "{restarted}, журнал запуска не записан ({error})",
+                "{restarted}, the run journal was not written ({error})"
+            ),
         };
     }
     match why {
@@ -353,30 +414,33 @@ fn restart_notice(hub: &Hub, interrupted: &[Interrupted]) {
         let (title, department) = (&run.title, &run.department);
         match &run.recovered {
             Recovered::Resumed { step } => {
-                resumed.push(format!("- «{title}» (отдел {department}), шаг {step}"));
+                resumed.push(sayf!("- «{title}» (отдел {department}), шаг {step}", "- “{title}” (department {department}), step {step}"));
             }
-            Recovered::Held { step, why } => waiting.push(format!(
-                "- «{title}» (отдел {department}), шаг {step}: {why}. В карточке задачи: «Подождать ещё», «Перезапустить шаг» или «Остановить»."
+            Recovered::Held { step, why } => waiting.push(sayf!(
+                "- «{title}» (отдел {department}), шаг {step}: {why}. В карточке задачи: «Подождать ещё», «Перезапустить шаг» или «Остановить».", "- “{title}” (department {department}), step {step}: {why}. On the task card: “Wait longer”, “Restart step” or “Stop”."
             )),
-            Recovered::Stuck { reason } => waiting.push(format!(
-                "- «{title}» (отдел {department}): {reason}. Задача ждёт: «Ещё круг» запускает заново."
+            Recovered::Stuck { reason } => waiting.push(sayf!(
+                "- «{title}» (отдел {department}): {reason}. Задача ждёт: «Ещё круг» запускает заново.", "- “{title}” (department {department}): {reason}. The task is waiting: “Another round” starts it again."
             )),
         }
     }
-    let mut body = format!(
+    let mut body = sayf!(
         "Сервер перезапущен, шедших запусков: {}.",
+        "The server restarted, runs in progress: {}.",
         interrupted.len()
     );
     if !resumed.is_empty() {
-        body.push_str(&format!(
+        body.push_str(&sayf!(
             "\n\nПродолжаются с прерванного шага ({}):\n{}",
+            "\n\nContinuing from the interrupted step ({}):\n{}",
             resumed.len(),
             resumed.join("\n")
         ));
     }
     if !waiting.is_empty() {
-        body.push_str(&format!(
+        body.push_str(&sayf!(
             "\n\nЖдут вашего решения ({}):\n{}",
+            "\n\nWaiting for your decision ({}):\n{}",
             waiting.len(),
             waiting.join("\n")
         ));
@@ -384,8 +448,9 @@ fn restart_notice(hub: &Hub, interrupted: &[Interrupted]) {
     let _ = hub.send_mail(
         AgentId::from(NOTICE_FROM),
         AgentId::orchestrator(),
-        format!(
+        sayf!(
             "Перезапуск сервера: продолжено {}, ждут решения {}",
+            "Server restart: {} continued, {} waiting for a decision",
             resumed.len(),
             waiting.len()
         ),
@@ -426,7 +491,7 @@ impl Runs {
             let recovered = match home.departments.get(&work.department) {
                 Some(dept) => recover(dept, &task, work),
                 None => Recovered::Stuck {
-                    reason: "сервер перезапущен".into(),
+                    reason: say("сервер перезапущен", "the server restarted").into(),
                 },
             };
             let now = now_ms();
@@ -451,7 +516,11 @@ impl Runs {
             });
             crate::diag::diag(
                 "INFO",
-                &format!("после перезапуска задача {}: {recovered:?}", task.id),
+                &sayf!(
+                    "после перезапуска задача {}: {recovered:?}",
+                    "after the restart task {}: {recovered:?}",
+                    task.id
+                ),
             );
             interrupted.push(Interrupted {
                 title: task.title.clone(),
@@ -469,8 +538,8 @@ impl Runs {
             let _ = hub.send_mail(
                 AgentId::from(NOTICE_FROM),
                 AgentId::orchestrator(),
-                "Проверьте журнал расходов".into(),
-                format!("Не удалось восстановить записей: {unreadable}. Показанная сумма может быть ниже фактической."),
+                say("Проверьте журнал расходов", "Check the spend ledger").into(),
+                sayf!("Не удалось восстановить записей: {unreadable}. Показанная сумма может быть ниже фактической.", "Records that could not be recovered: {unreadable}. The amount shown may be lower than the real one."),
                 None,
             );
         }
@@ -540,14 +609,20 @@ impl Runs {
             let _ = self.hub.send_mail(
                 AgentId::from(crate::orchestrator::FROM),
                 AgentId::orchestrator(),
-                "Передал код".into(),
-                format!("Код ушёл в задачу «{}».", task.title),
+                say("Передал код", "Passed the code on").into(),
+                sayf!(
+                    "Код ушёл в задачу «{}».",
+                    "The code went to the task “{}”.",
+                    task.title
+                ),
                 None,
             );
             return Ok(());
         }
         let orchestrator = self.shared.lock().unwrap().orchestrator.clone();
-        let orchestrator = orchestrator.ok_or_else(|| "оркестратор не запущен".to_owned())?;
+        let orchestrator = orchestrator.ok_or_else(|| {
+            say("оркестратор не запущен", "the orchestrator is not running").to_owned()
+        })?;
         if let Some(key) = telegram_key {
             let source = format!("telegram:{key}:");
             if self.hub.tasks(true).iter().any(|task| {
@@ -573,7 +648,12 @@ impl Runs {
                 .text
                 .to_lowercase()
                 .split(|c: char| !c.is_alphabetic())
-                .any(|word| matches!(word, "код" | "кода" | "коду" | "кодом" | "коды"))
+                .any(|word| {
+                    matches!(
+                        word,
+                        "код" | "кода" | "коду" | "кодом" | "коды" | "code" | "codes"
+                    )
+                })
         };
         let mut asking = self.hub.tasks(false).into_iter().filter(|task| {
             task.work.as_ref().is_some_and(|work| {
@@ -641,13 +721,13 @@ impl Runs {
     ) -> Result<String, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err("пустое сообщение".into());
+            return Err(say("пустое сообщение", "empty message").into());
         }
         let mut parts = agent.split(':');
         let (Some(department), Some(member), Some(task), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return Err("это не агент отдела".into());
+            return Err(say("это не агент отдела", "this is not a department agent").into());
         };
         let running = self
             .shared
@@ -657,7 +737,11 @@ impl Runs {
             .get(task)
             .is_some_and(|run| run.department == department);
         if !running || member.is_empty() {
-            return Err("задача этого агента сейчас не выполняется".into());
+            return Err(say(
+                "задача этого агента сейчас не выполняется",
+                "this agent's task is not running now",
+            )
+            .into());
         }
         let mut text = text.to_owned();
         if !files.is_empty() {
@@ -665,18 +749,24 @@ impl Runs {
             let dept = home
                 .departments
                 .get(department)
-                .ok_or_else(|| "отдела нет".to_owned())?;
-            let local = copy_attachments(&home.root, &files, &dept.run_dir(task))
-                .map_err(|error| format!("не скопировал файлы: {error}"))?;
+                .ok_or_else(|| say("отдела нет", "there is no such department").to_owned())?;
+            let local =
+                copy_attachments(&home.root, &files, &dept.run_dir(task)).map_err(|error| {
+                    sayf!(
+                        "не скопировал файлы: {error}",
+                        "could not copy the files: {error}"
+                    )
+                })?;
             if local.is_empty() {
-                return Err("файлов нет во входящих".into());
+                return Err(say("файлов нет во входящих", "the files are not in the inbox").into());
             }
             self.attach(task, files)?;
-            text.push_str(
+            text.push_str(say(
                 "
 
 Приложил файлы:",
-            );
+                "\n\nAttached files:",
+            ));
             for path in local {
                 text.push_str(&format!(
                     "
@@ -780,36 +870,50 @@ impl Runs {
             // Waits for the owner to create the proposed department.
             Some(proposal) => {
                 if home.departments.contains_key(&proposal.id) {
-                    return Err(format!("отдел {} уже есть", proposal.id));
+                    return Err(sayf!(
+                        "отдел {} уже есть",
+                        "department {} already exists",
+                        proposal.id
+                    ));
                 }
                 if !crate::department::valid_id(&proposal.id) {
-                    return Err(format!("недопустимый id отдела {:?}", proposal.id));
+                    return Err(sayf!(
+                        "недопустимый id отдела {:?}",
+                        "invalid department id {:?}",
+                        proposal.id
+                    ));
                 }
                 (proposal.id.clone(), proposal.default_risk)
             }
             None => {
-                let dept = home
-                    .departments
-                    .get(&new.department)
-                    .ok_or_else(|| format!("нет отдела {}", new.department))?;
+                let dept = home.departments.get(&new.department).ok_or_else(|| {
+                    sayf!("нет отдела {}", "there is no department {}", new.department)
+                })?;
                 (dept.id.clone(), dept.default_risk)
             }
         };
         for dep in &new.depends_on {
             if self.hub.task(dep).and_then(|t| t.work).is_none() {
-                return Err(format!("нет задачи отдела {dep}"));
+                return Err(sayf!(
+                    "нет задачи отдела {dep}",
+                    "there is no department task {dep}"
+                ));
             }
         }
         if let Some(parent) = &new.parent {
             if self.hub.task(parent).is_none() {
-                return Err(format!("нет задачи {parent}"));
+                return Err(sayf!("нет задачи {parent}", "there is no task {parent}"));
             }
         }
         if new
             .budget_usd
             .is_some_and(|budget| !(budget > 0.0 && budget <= 1000.0))
         {
-            return Err("бюджет задачи должен быть больше 0 и не больше 1000".into());
+            return Err(say(
+                "бюджет задачи должен быть больше 0 и не больше 1000",
+                "the task budget must be above 0 and no more than 1000",
+            )
+            .into());
         }
         let risk = new.risk.unwrap_or(default_risk);
         let mut work = WorkInfo {
@@ -838,8 +942,9 @@ impl Runs {
         if let Some(work) = &task.work {
             crate::diag::diag(
                 "INFO",
-                &format!(
+                &sayf!(
                     "задача {} [{}] создана ({}), {} «{}»",
+                    "task {} [{}] created ({}), {} “{}”",
                     task.id,
                     work.department,
                     by.as_str(),
@@ -857,7 +962,7 @@ impl Runs {
     pub fn answer(&self, task: &str, text: &str) -> Result<TaskSnapshot, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err("пустой ответ".into());
+            return Err(say("пустой ответ", "empty answer").into());
         }
         let updated = self
             .hub
@@ -879,7 +984,11 @@ impl Runs {
                 Ok(())
             })
             .map_err(|error| match error {
-                TaskError::Invalid("no open questions") => "у задачи нет открытых вопросов".into(),
+                TaskError::Invalid("no open questions") => say(
+                    "у задачи нет открытых вопросов",
+                    "the task has no open questions",
+                )
+                .into(),
                 other => other.to_string(),
             })?;
         self.kick();
@@ -894,7 +1003,10 @@ impl Runs {
             .task(task)
             .and_then(|t| t.work)
             .and_then(|w| w.proposal)
-            .ok_or("у задачи нет предложенного отдела")?;
+            .ok_or(say(
+                "у задачи нет предложенного отдела",
+                "the task has no proposed department",
+            ))?;
         let target = if create {
             let root = self.home().root.clone();
             crate::home::create_department(&root, &proposal).map_err(|e| format!("{e:#}"))?;
@@ -990,7 +1102,7 @@ impl Runs {
     pub fn owner_return(&self, task: &str, note: &str) -> Result<TaskSnapshot, String> {
         let note = note.trim();
         if note.is_empty() {
-            return Err("пустое замечание".into());
+            return Err(say("пустое замечание", "empty comment").into());
         }
         let updated = self
             .hub
@@ -1001,7 +1113,8 @@ impl Runs {
                 ) {
                     return Err(TaskError::Invalid("task has no result to return"));
                 }
-                work.review_notes.push(format!("хозяин: {note}"));
+                work.review_notes
+                    .push(sayf!("хозяин: {note}", "owner: {note}"));
                 work.state = WorkState::Queued;
                 work.stuck_reason = None;
                 Ok(())
@@ -1019,7 +1132,7 @@ impl Runs {
         questions: &[String],
     ) -> Result<TaskSnapshot, String> {
         if questions.iter().all(|q| q.trim().is_empty()) {
-            return Err("пустые вопросы".into());
+            return Err(say("пустые вопросы", "empty questions").into());
         }
         self.hub
             .update_work(by.clone(), task, |_, work| {
@@ -1049,14 +1162,16 @@ impl Runs {
     /// Raises a department's month limit by half, rounded up to a dollar.
     pub fn raise_month_limit(&self, department: &str) -> Result<(f64, f64), String> {
         let home = self.home();
-        let dept = home
-            .departments
-            .get(department)
-            .ok_or_else(|| format!("нет отдела {department}"))?;
-        let old = dept
-            .limits
-            .month_usd
-            .ok_or("у отдела нет месячного лимита")?;
+        let dept = home.departments.get(department).ok_or_else(|| {
+            sayf!(
+                "нет отдела {department}",
+                "there is no department {department}"
+            )
+        })?;
+        let old = dept.limits.month_usd.ok_or(say(
+            "у отдела нет месячного лимита",
+            "the department has no monthly limit",
+        ))?;
         let new = (old * 1.5).ceil();
         crate::home::set_month_limit(&home.root, department, new).map_err(|e| format!("{e:#}"))?;
         self.reload().map_err(|e| format!("{e:#}"))?;
@@ -1170,7 +1285,7 @@ impl Runs {
 
     pub fn pause_schedule(&self, key: &str, paused: bool) -> Result<(), String> {
         if self.find_schedule(key).is_none() {
-            return Err("нет такого расписания".into());
+            return Err(say("нет такого расписания", "there is no such schedule").into());
         }
         let mut shared = self.shared.lock().unwrap();
         let entry = shared.schedules.entries.entry(key.to_owned()).or_default();
@@ -1185,7 +1300,9 @@ impl Runs {
 
     /// Puts the scheduled task into the queue now, outside its schedule.
     pub fn run_schedule(&self, key: &str) -> Result<TaskSnapshot, String> {
-        let (department, schedule) = self.find_schedule(key).ok_or("нет такого расписания")?;
+        let (department, schedule) = self
+            .find_schedule(key)
+            .ok_or(say("нет такого расписания", "there is no such schedule"))?;
         self.create_scheduled(&department, &schedule)
     }
 
@@ -1243,35 +1360,47 @@ impl Runs {
             };
             let open = work.questions.iter().filter(|q| q.answer.is_none()).count();
             let what = match work.state {
-                WorkState::Waiting if open > 0 => format!("вопросов без ответа: {open}"),
-                WorkState::Waiting => "ждёт вашего решения".to_owned(),
-                WorkState::Stuck => format!(
-                    "застряла: {}",
-                    work.stuck_reason.as_deref().unwrap_or("причина в карточке")
+                WorkState::Waiting if open > 0 => sayf!(
+                    "вопросов без ответа: {open}",
+                    "unanswered questions: {open}"
                 ),
-                WorkState::Review => "ждёт приёмки".to_owned(),
+                WorkState::Waiting => {
+                    say("ждёт вашего решения", "waiting for your decision").to_owned()
+                }
+                WorkState::Stuck => sayf!(
+                    "застряла: {}",
+                    "stuck: {}",
+                    work.stuck_reason
+                        .as_deref()
+                        .unwrap_or(say("причина в карточке", "the reason is on the card"))
+                ),
+                WorkState::Review => say("ждёт приёмки", "waiting for acceptance").to_owned(),
                 _ => continue,
             };
             let days = now.saturating_sub(task.updated_ms) / 86_400_000;
             let since = if days == 0 {
-                "сегодня".to_owned()
+                say("сегодня", "today").to_owned()
             } else {
-                format!("{days} дн.")
+                sayf!("{days} дн.", "{days} d")
             };
-            lines.push(format!(
+            lines.push(sayf!(
                 "- «{}» (отдел {}, {}): {what}; ждёт {since}",
-                task.title, work.department, task.id
+                "- “{}” (department {}, {}): {what}; waiting: {since}",
+                task.title,
+                work.department,
+                task.id
             ));
             ids.push(task.id.clone());
         }
         if lines.is_empty() {
             return ids;
         }
-        let body = format!(
+        let body = sayf!(
             "Ждут вашего ответа задач: {}.
 {}
 
 Ответьте в карточке задачи или здесь; ненужную задачу можно остановить.",
+            "Tasks waiting for you: {}.\n{}\n\nAnswer on the task card or here; a task you no longer need can be stopped.",
             lines.len(),
             lines.join(
                 "
@@ -1281,7 +1410,7 @@ impl Runs {
         if let Err(error) = self.hub.send_mail(
             AgentId::from(NOTICE_FROM),
             AgentId::orchestrator(),
-            "Ждут вас".into(),
+            say("Ждут вас", "Waiting for you").into(),
             body,
             None,
         ) {
@@ -1388,7 +1517,11 @@ fn take_request_files(root: &Path, inbox: &Path, run_dir: &Path) -> Vec<String> 
         if !moved {
             crate::diag::diag(
                 "WARN",
-                &format!("файл заказа не перенесён: {}", from.display()),
+                &sayf!(
+                    "файл заказа не перенесён: {}",
+                    "the order file was not moved: {}",
+                    from.display()
+                ),
             );
             continue;
         }
@@ -1462,7 +1595,13 @@ fn copy_attachments(
         let to = run_dir.join("inputs").join("owner").join(batch).join(name);
         if !to.exists() {
             if !from.is_file() {
-                crate::diag::diag("WARN", &format!("файла хозяина нет: {attachment}"));
+                crate::diag::diag(
+                    "WARN",
+                    &sayf!(
+                        "файла хозяина нет: {attachment}",
+                        "the owner's file is missing: {attachment}"
+                    ),
+                );
                 continue;
             }
             if let Some(parent) = to.parent() {
@@ -1775,11 +1914,12 @@ impl Engine {
             let step = silence.step.clone().unwrap_or_else(|| "?".into());
             crate::diag::diag(
                 "WARN",
-                &format!(
+                &sayf!(
                     "задача {task}: молчит {minutes} мин на шаге {step}, последнее: {}{}",
+                    "task {task}: silent for {minutes} min at step {step}, last: {}{}",
                     silence.last,
                     if restart {
-                        ", шаг перезапущен"
+                        say(", шаг перезапущен", ", step restarted")
                     } else {
                         ""
                     }
@@ -1787,9 +1927,9 @@ impl Engine {
             );
             if restart {
                 self.notify(
-                    "Шаг перезапущен",
-                    format!(
-                        "Задача «{title}»: агент молчал {minutes} мин на шаге {step} (последнее: {}). Шаг перезапущен в новой сессии, работа продолжится с файлов.",
+                    say("Шаг перезапущен", "Step restarted"),
+                    sayf!(
+                        "Задача «{title}»: агент молчал {minutes} мин на шаге {step} (последнее: {}). Шаг перезапущен в новой сессии, работа продолжится с файлов.", "Task “{title}”: the agent was silent for {minutes} min at step {step} (last: {}). The step was restarted in a new session, the work continues from the files.",
                         silence.last
                     ),
                 );
@@ -1802,22 +1942,28 @@ impl Engine {
             if held {
                 // Asked again after "wait more": the run still waits.
                 self.notify(
-                    "Запуск ждёт решения",
-                    format!(
-                        "Задача «{title}»: запуск прерван перезапуском сервера на шаге {step} и ждёт вашего решения. Что делать с запуском?"
+                    say("Запуск ждёт решения", "A run is waiting for a decision"),
+                    sayf!(
+                        "Задача «{title}»: запуск прерван перезапуском сервера на шаге {step} и ждёт вашего решения. Что делать с запуском?", "Task “{title}”: a server restart cut the run off at step {step} and it is waiting for your decision. What should happen to the run?"
                     ),
                 );
                 continue;
             }
             let why = if silence.external {
-                "На этом шаге уже было действие наружу, поэтому сам я его не перезапускаю."
+                say(
+                    "На этом шаге уже было действие наружу, поэтому сам я его не перезапускаю.",
+                    "This step had already done something outside, so I do not restart it by myself.",
+                )
             } else {
-                "Шаг уже перезапускался один раз."
+                say(
+                    "Шаг уже перезапускался один раз.",
+                    "The step was already restarted once.",
+                )
             };
             self.notify(
-                "Запуск молчит",
-                format!(
-                    "Задача «{title}»: агент молчит {minutes} мин на шаге {step} (последнее: {}). {why} Что делать с запуском?",
+                say("Запуск молчит", "A run is silent"),
+                sayf!(
+                    "Задача «{title}»: агент молчит {minutes} мин на шаге {step} (последнее: {}). {why} Что делать с запуском?", "Task “{title}”: the agent has been silent for {minutes} min at step {step} (last: {}). {why} What should happen to the run?",
                     silence.last
                 ),
             );
@@ -1892,7 +2038,11 @@ impl Engine {
             if calls.len() + need > sources::CALLS_PER_HOUR {
                 crate::diag::diag(
                     "WARN",
-                    &format!("отдел {}: лимит запросов gh в час, опрос отложен", dept.id),
+                    &sayf!(
+                        "отдел {}: лимит запросов gh в час, опрос отложен",
+                        "department {}: hourly gh request limit reached, polling postponed",
+                        dept.id
+                    ),
                 );
                 continue;
             }
@@ -1917,7 +2067,11 @@ impl Engine {
             if let Err(error) = &poll.found {
                 crate::diag::diag(
                     "WARN",
-                    &format!("отдел {department}: опрос {} не удался: {error}", poll.spec),
+                    &sayf!(
+                        "отдел {department}: опрос {} не удался: {error}",
+                        "department {department}: polling {} failed: {error}",
+                        poll.spec
+                    ),
                 );
                 continue;
             }
@@ -1947,19 +2101,30 @@ impl Engine {
             Ok(task) => {
                 crate::diag::diag(
                     "INFO",
-                    &format!(
+                    &sayf!(
                         "задача {} [{department}] создана из события {}",
-                        task.id, found.key
+                        "task {} [{department}] created from the event {}",
+                        task.id,
+                        found.key
                     ),
                 );
                 self.notify(
-                    "Задача из события",
-                    format!("Отдел {department}: {}\n{}", found.title, found.url),
+                    say("Задача из события", "Task from an event"),
+                    sayf!(
+                        "Отдел {department}: {}\n{}",
+                        "Department {department}: {}\n{}",
+                        found.title,
+                        found.url
+                    ),
                 );
             }
             Err(error) => crate::diag::diag(
                 "WARN",
-                &format!("событие {} не стало задачей: {error}", found.key),
+                &sayf!(
+                    "событие {} не стало задачей: {error}",
+                    "event {} did not become a task: {error}",
+                    found.key
+                ),
             ),
         }
     }
@@ -1984,9 +2149,9 @@ impl Engine {
         // Only a branch a reviewer has looked at goes out by itself.
         if !reviewed {
             self.notify(
-                "PR не открыт",
-                format!(
-                    "Задача «{title}» сделана без ревью, поэтому ветка сама не уходит в GitHub: она в локальном репозитории."
+                say("PR не открыт", "The PR was not opened"),
+                sayf!(
+                    "Задача «{title}» сделана без ревью, поэтому ветка сама не уходит в GitHub: она в локальном репозитории.", "Task “{title}” was done without a review, so the branch does not go to GitHub by itself: it is in the local repository."
                 ),
             );
             self.after_delivery(task, None);
@@ -2034,22 +2199,22 @@ impl Engine {
                     Ok(())
                 });
                 self.notify(
-                    "Черновик PR готов",
-                    format!("Задача «{title}»: {url}\nЧерновик смотрите и вливаете вы."),
+                    say("Черновик PR готов", "Draft PR is ready"),
+                    sayf!("Задача «{title}»: {url}\nЧерновик смотрите и вливаете вы.", "Task “{title}”: {url}\nYou review and merge the draft."),
                 );
                 self.after_delivery(task, Some(url));
             }
             Ok(None) => {
                 self.notify(
-                    "Нечего отдавать в PR",
-                    format!("Задача «{title}» не сделала ни одного коммита."),
+                    say("Нечего отдавать в PR", "Nothing to put in a PR"),
+                    sayf!("Задача «{title}» не сделала ни одного коммита.", "Task “{title}” made no commits."),
                 );
                 self.after_delivery(task, None);
             }
             Err(error) => self.notify(
-                "Ветка не ушла в GitHub",
-                format!(
-                    "Задача «{title}»: {error}\nРезультат на месте, ветка есть в локальном репозитории."
+                say("Ветка не ушла в GitHub", "The branch did not reach GitHub"),
+                sayf!(
+                    "Задача «{title}»: {error}\nРезультат на месте, ветка есть в локальном репозитории.", "Task “{title}”: {error}\nThe result is in place, the branch is in the local repository."
                 ),
             ),
         }
@@ -2083,10 +2248,12 @@ impl Engine {
                 Ok(())
             });
             self.notify(
-                "Опубликовать комментарий?",
-                format!(
+                say("Опубликовать комментарий?", "Post the comment?"),
+                sayf!(
                     "Задача «{}» готова. Комментарий в {}:\n{text}",
-                    snapshot.title, event.url
+                    "Task “{}” is done. Comment for {}:\n{text}",
+                    snapshot.title,
+                    event.url
                 ),
             );
         }
@@ -2118,7 +2285,13 @@ impl Engine {
     fn commented(&mut self, task: &str, result: Result<(), String>) {
         let title = self.hub.task(task).map(|t| t.title).unwrap_or_default();
         match result {
-            Ok(()) => crate::diag::diag("INFO", &format!("задача {task}: комментарий опубликован")),
+            Ok(()) => crate::diag::diag(
+                "INFO",
+                &sayf!(
+                    "задача {task}: комментарий опубликован",
+                    "task {task}: comment posted"
+                ),
+            ),
             Err(error) => {
                 // It did not go: the next approval tries again.
                 let _ = self.hub.update_work(Self::by(), task, |_, work| {
@@ -2126,8 +2299,8 @@ impl Engine {
                     Ok(())
                 });
                 self.notify(
-                    "Комментарий не опубликован",
-                    format!("Задача «{title}»: {error}"),
+                    say("Комментарий не опубликован", "The comment was not posted"),
+                    sayf!("Задача «{title}»: {error}", "Task “{title}”: {error}"),
                 );
             }
         }
@@ -2245,8 +2418,8 @@ impl Engine {
         if saved.is_err() {
             self.stop(&task, StopReason::Storage);
             self.notify(
-                "Расход не записан",
-                format!("Задача {task}: не удалось сохранить расход в журнале. Проверьте диск и права доступа."),
+                say("Расход не записан", "Spend was not recorded"),
+                sayf!("Задача {task}: не удалось сохранить расход в журнале. Проверьте диск и права доступа.", "Task {task}: could not save the spend to the ledger. Check the disk and the access rights."),
             );
         }
         let Some(dept) = home.departments.get(&department) else {
@@ -2263,17 +2436,18 @@ impl Engine {
             let warn = limit * dept.limits.warn_ratio;
             if before < limit && after >= limit {
                 self.notify(
-                    "лимит отдела исчерпан",
-                    format!(
-                        "Отдел «{}» потратил ${after:.2} из ${limit:.2} за {month}. Текущие задачи остановлены, новые ждут. Поднимите limits.month_usd в departments/{}/department.toml, если нужно продолжить.",
+                    say("лимит отдела исчерпан", "department limit used up"),
+                    sayf!(
+                        "Отдел «{}» потратил ${after:.2} из ${limit:.2} за {month}. Текущие задачи остановлены, новые ждут. Поднимите limits.month_usd в departments/{}/department.toml, если нужно продолжить.", "Department “{}” spent ${after:.2} of ${limit:.2} in {month}. Current tasks are stopped and new ones wait. Raise limits.month_usd in departments/{}/department.toml to continue.",
                         dept.title, dept.id
                     ),
                 );
             } else if warn < limit && before < warn && after >= warn {
                 self.notify(
-                    "лимит отдела кончается",
-                    format!(
+                    say("лимит отдела кончается", "department limit is running out"),
+                    sayf!(
                         "Отдел «{}» потратил ${after:.2} из ${limit:.2} за {month}.",
+                        "Department “{}” spent ${after:.2} of ${limit:.2} in {month}.",
                         dept.title
                     ),
                 );
@@ -2319,7 +2493,14 @@ impl Engine {
             }
             let work = task.work.as_ref().expect("filtered");
             let Some(dept) = home.departments.get(&work.department) else {
-                self.mark_stuck(&task.id, format!("нет отдела {}", work.department));
+                self.mark_stuck(
+                    &task.id,
+                    sayf!(
+                        "нет отдела {}",
+                        "there is no department {}",
+                        work.department
+                    ),
+                );
                 continue;
             };
             let busy = self
@@ -2355,7 +2536,13 @@ impl Engine {
                         }
                     }
                     Some((_, dep_work)) if dep_work.state == WorkState::Cancelled => {
-                        self.mark_stuck(&task.id, format!("зависимость {dep} отменена"));
+                        self.mark_stuck(
+                            &task.id,
+                            sayf!(
+                                "зависимость {dep} отменена",
+                                "dependency {dep} was cancelled"
+                            ),
+                        );
                         ready = false;
                         break;
                     }
@@ -2364,7 +2551,13 @@ impl Engine {
                         break;
                     }
                     None => {
-                        self.mark_stuck(&task.id, format!("зависимость {dep} не найдена"));
+                        self.mark_stuck(
+                            &task.id,
+                            sayf!(
+                                "зависимость {dep} не найдена",
+                                "dependency {dep} was not found"
+                            ),
+                        );
                         ready = false;
                         break;
                     }
@@ -2372,7 +2565,10 @@ impl Engine {
             }
             if ready {
                 if let Err(error) = self.launch(&home, dept, task, &inputs) {
-                    self.mark_stuck(&task.id, format!("запуск не удался: {error:#}"));
+                    self.mark_stuck(
+                        &task.id,
+                        sayf!("запуск не удался: {error:#}", "the run failed: {error:#}"),
+                    );
                 }
             }
         }
@@ -2394,7 +2590,12 @@ impl Engine {
         let kind = dept.run_kind(work.small, work.fallback);
         crate::diag::diag(
             "INFO",
-            &format!("запуск {run_id}: задача {} [{}] {kind:?}", task.id, dept.id),
+            &sayf!(
+                "запуск {run_id}: задача {} [{}] {kind:?}",
+                "run {run_id}: task {} [{}] {kind:?}",
+                task.id,
+                dept.id
+            ),
         );
         let requests = request_catalog(home, &self.hub, task);
         let mut project = crate::projectmem::RunProject::new(&dept.repos, work.repo.as_deref());
@@ -2417,7 +2618,14 @@ impl Engine {
             Ok(Some(state)) if state.resume.is_some() && state.task == task.id => Some(state),
             Ok(_) => None,
             Err(error) => {
-                crate::server_diag!("журнал запуска задачи {} не прочитан: {error}", task.id);
+                crate::server_diag!(
+                    "{}",
+                    sayf!(
+                        "журнал запуска задачи {} не прочитан: {error}",
+                        "the run journal of task {} could not be read: {error}",
+                        task.id
+                    )
+                );
                 None
             }
         };
@@ -2428,7 +2636,11 @@ impl Engine {
         if let Some(preset) = mentor.filter(|_| kind != RunKind::Small) {
             crate::diag::diag(
                 "INFO",
-                &format!("запуск {run_id}: наставник {}", preset.title),
+                &sayf!(
+                    "запуск {run_id}: наставник {}",
+                    "run {run_id}: mentor {}",
+                    preset.title
+                ),
             );
         }
         if let Some(proxy) = &dept.proxy {
@@ -2457,8 +2669,12 @@ impl Engine {
             // behind the owner's back either. "Ещё круг" starts it afresh.
             let _ = crate::runstate::clear(&run_dir);
             anyhow::bail!(
-                "workflow отдела изменился после перезапуска сервера, продолжить с шага {} нельзя",
-                state.checkpoint.step
+                "{}",
+                sayf!(
+                    "workflow отдела изменился после перезапуска сервера, продолжить с шага {} нельзя",
+                    "the department's workflow changed after a server restart, it cannot continue from step {}",
+                    state.checkpoint.step
+                )
             );
         }
         let started_ms = now_ms();
@@ -2512,12 +2728,13 @@ impl Engine {
         if let Some(resume) = &resume {
             crate::diag::diag(
                 "INFO",
-                &format!(
+                &sayf!(
                     "запуск {run_id}: продолжение задачи {} с шага {}{}",
+                    "run {run_id}: continuing task {} from step {}{}",
                     task.id,
                     resume.checkpoint.step,
                     if hold {
-                        ", ждёт решения"
+                        say(", ждёт решения", ", waiting for a decision")
                     } else {
                         ""
                     }
@@ -2679,15 +2896,26 @@ impl Engine {
         let depth = ancestors(&self.hub, task).len();
         let orchestrator = self.shared.lock().unwrap().orchestrator.clone();
         let refusal = if depth >= MAX_REQUEST_DEPTH {
-            Some(format!(
-                "заказ другому отделу не принят: цепочка заказов уже {MAX_REQUEST_DEPTH} уровня"
+            Some(sayf!(
+                "заказ другому отделу не принят: цепочка заказов уже {MAX_REQUEST_DEPTH} уровня",
+                "order for another department refused: the chain of orders is already {MAX_REQUEST_DEPTH} levels deep"
             ))
         } else if orchestrator.is_none() {
-            Some("заказ другому отделу не принят: оркестратор не запущен".to_owned())
+            Some(
+                say(
+                    "заказ другому отделу не принят: оркестратор не запущен",
+                    "order for another department refused: the orchestrator is not running",
+                )
+                .to_owned(),
+            )
         } else {
             None
         };
-        let summary = format!("Ждёт заказа другому отделу:\n{}", short(&text, 600));
+        let summary = sayf!(
+            "Ждёт заказа другому отделу:\n{}",
+            "Waiting for an order placed with another department:\n{}",
+            short(&text, 600)
+        );
         let _ = self.hub.update_work(Self::by(), task, |_, work| {
             match &refusal {
                 Some(reason) => {
@@ -2721,8 +2949,13 @@ impl Engine {
         self.agents.retain(|_, meta| meta.task != finished.task);
         self.shared.lock().unwrap().running.remove(&finished.task);
         let storage_failure = active.journal.failure().or_else(|| {
-            (active.reason.get() == Some(StopReason::Storage))
-                .then(|| "Расход не записан в журнал".to_owned())
+            (active.reason.get() == Some(StopReason::Storage)).then(|| {
+                say(
+                    "Расход не записан в журнал",
+                    "Spend was not recorded in the ledger",
+                )
+                .to_owned()
+            })
         });
         if let Some(reason) = storage_failure {
             let _ = self.hub.update_work(Self::by(), &finished.task, |_, work| {
@@ -2806,7 +3039,10 @@ impl Engine {
                 if let Err(error) = project.publish() {
                     crate::diag::diag(
                         "WARN",
-                        &format!("ветка задачи {task} не забрана: {error:#}"),
+                        &sayf!(
+                            "ветка задачи {task} не забрана: {error:#}",
+                            "the branch of task {task} was not fetched: {error:#}"
+                        ),
                     );
                 }
             }
@@ -2822,7 +3058,7 @@ impl Engine {
         }
         let questions = take_questions(&active.run_dir);
         if finished.result.is_ok() && !questions.is_empty() {
-            let from = format!("отдел {}", active.department);
+            let from = sayf!("отдел {}", "department {}", active.department);
             let _ = self.hub.update_work(Self::by(), &task, |_, work| {
                 for text in &questions {
                     work.questions.push(agentsflow_events::Question {
@@ -2833,7 +3069,11 @@ impl Engine {
                 }
                 work.state = WorkState::Waiting;
                 work.stuck_reason = None;
-                work.result_summary = "Отдел ждёт ответов на вопросы.".into();
+                work.result_summary = say(
+                    "Отдел ждёт ответов на вопросы.",
+                    "The department is waiting for answers.",
+                )
+                .into();
                 if let Some(run) = work.runs.last_mut() {
                     run.finished_ms = Some(now);
                     run.outcome = "questions".into();
@@ -2895,7 +3135,10 @@ impl Engine {
                     .unwrap_or_default();
                 crate::diag::diag(
                     "WARN",
-                    &format!("задача {task}: кончился лимит Codex, дальше {name}"),
+                    &sayf!(
+                        "задача {task}: кончился лимит Codex, дальше {name}",
+                        "task {task}: the Codex limit ran out, continuing with {name}"
+                    ),
                 );
                 let updated = self.hub.update_work(Self::by(), &task, |_, work| {
                     work.state = WorkState::Queued;
@@ -2909,8 +3152,12 @@ impl Engine {
                 });
                 if let Ok(updated) = updated {
                     self.notify(
-                        "Кончился лимит Codex",
-                        format!("Задача «{}» продолжается на {name}.", updated.title),
+                        say("Кончился лимит Codex", "The Codex limit ran out"),
+                        sayf!(
+                            "Задача «{}» продолжается на {name}.",
+                            "Task “{}” continues on {name}.",
+                            updated.title
+                        ),
                     );
                 }
             }
@@ -2919,38 +3166,59 @@ impl Engine {
                 let snapshot = self.hub.task(&task);
                 let work = snapshot.as_ref().and_then(|t| t.work.as_ref());
                 let reason = match active.reason.get() {
-                    Some(StopReason::Owner) => "остановлено хозяином".to_owned(),
-                    Some(StopReason::Timeout) => format!(
+                    Some(StopReason::Owner) => {
+                        say("остановлено хозяином", "stopped by the owner").to_owned()
+                    }
+                    Some(StopReason::Timeout) => sayf!(
                         "вышло время ({} мин)",
+                        "time ran out ({} min)",
                         dept.map_or(0, |d| d.limits.timeout_mins)
                     ),
-                    Some(StopReason::Budget) => format!(
+                    Some(StopReason::Budget) => sayf!(
                         "превышен бюджет задачи ${:.2}",
+                        "task budget of ${:.2} exceeded",
                         work.and_then(|w| w.budget_usd)
                             .or(dept.map(|d| d.limits.task_usd))
                             .unwrap_or_default()
                     ),
-                    Some(StopReason::Month) => "кончился месячный лимит отдела".to_owned(),
-                    Some(StopReason::Shutdown) => "сервер остановлен".to_owned(),
-                    Some(StopReason::Storage) => "Расход не записан в журнал".to_owned(),
-                    Some(StopReason::Stalled) if active.held => format!(
+                    Some(StopReason::Month) => say(
+                        "кончился месячный лимит отдела",
+                        "the department's monthly limit is used up",
+                    )
+                    .to_owned(),
+                    Some(StopReason::Shutdown) => {
+                        say("сервер остановлен", "the server stopped").to_owned()
+                    }
+                    Some(StopReason::Storage) => say(
+                        "Расход не записан в журнал",
+                        "Spend was not recorded in the ledger",
+                    )
+                    .to_owned(),
+                    Some(StopReason::Stalled) if active.held => sayf!(
                         "прерван перезапуском сервера на шаге {}, остановлено вами",
+                        "cut off by a server restart at step {}, stopped by you",
                         active.journal.state.borrow().checkpoint.step
                     ),
                     Some(StopReason::Stalled) => match &active.silence {
-                        Some(silence) => format!(
+                        Some(silence) => sayf!(
                             "молчал {} мин на шаге {} (последнее: {}), остановлено вами",
+                            "silent for {} min at step {} (last: {}), stopped by you",
                             silence.for_ms / 60_000,
                             silence.step.as_deref().unwrap_or("?"),
                             silence.last
                         ),
-                        None => "молчал, остановлено вами".to_owned(),
+                        None => {
+                            say("молчал, остановлено вами", "silent, stopped by you").to_owned()
+                        }
                     },
                     None => human_error(&error),
                 };
-                let mut summary = String::from("Что сделано:\n");
+                let mut summary = String::from(say("Что сделано:\n", "What was done:\n"));
                 if finished.history.is_empty() {
-                    summary.push_str("- ни один шаг не завершился\n");
+                    summary.push_str(say(
+                        "- ни один шаг не завершился\n",
+                        "- no step was finished\n",
+                    ));
                 }
                 for record in &finished.history {
                     summary.push_str(&format!(
@@ -2965,8 +3233,9 @@ impl Engine {
                         short(&record.output.replace('\n', " "), 160)
                     ));
                 }
-                summary.push_str(&format!(
+                summary.push_str(&sayf!(
                     "Потрачено: {}",
+                    "Spent: {}",
                     work.map_or_else(
                         || ledger::spent(0.0, 0, 0),
                         |w| ledger::spent(w.cost_usd, w.input_tokens, w.output_tokens)
@@ -2989,13 +3258,21 @@ impl Engine {
 
 fn human_error(error: &str) -> String {
     if error.starts_with("until not satisfied") {
-        "ревью не пройдено за отведённые круги".into()
+        say(
+            "ревью не пройдено за отведённые круги",
+            "the review did not pass within the allowed rounds",
+        )
+        .into()
     } else if error == "max_steps exceeded" {
-        "превышено число шагов workflow".into()
+        say(
+            "превышено число шагов workflow",
+            "the workflow ran out of steps",
+        )
+        .into()
     } else if error == "stopped" {
-        "остановлено".into()
+        say("остановлено", "stopped").into()
     } else {
-        format!("ошибка: {}", short(error, 300))
+        sayf!("ошибка: {}", "error: {}", short(error, 300))
     }
 }
 

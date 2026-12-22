@@ -1,3 +1,4 @@
+use crate::i18n::say;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,7 +498,7 @@ fn in_department_run(cwd: &Path) -> bool {
 fn foreign_violation() -> Violation {
     Violation {
         rule: FOREIGN,
-        reason: "папки других отделов и служебные файлы дома закрыты для этого отдела".into(),
+        reason: say("папки других отделов и служебные файлы дома закрыты для этого отдела", "the folders of other departments and the home's service files are closed to this department").into(),
     }
 }
 
@@ -621,7 +622,7 @@ pub fn owner_memory_write(tool: &str, input: &serde_json::Value) -> Option<Viola
     };
     hit.then(|| Violation {
         rule: FOREIGN,
-        reason: "память хозяина по проекту только для чтения: пиши в память бота, а факт для хозяина — в share.md".into(),
+        reason: say("память хозяина по проекту только для чтения: пиши в память бота, а факт для хозяина — в share.md", "the owner's project memory is read-only: write to the bot's memory, and put a fact for the owner into share.md").into(),
     })
 }
 

@@ -3,6 +3,7 @@
 //! rolled back.
 
 use crate::department::{self, Department};
+use crate::i18n::{say, sayf, templates_en};
 use agentsflow_events::AgentKind;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -819,15 +820,27 @@ pub fn init(root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let general = root.join("departments").join("general");
     let files = [
-        (root.join(CONFIG), CONFIG_TEMPLATE),
+        (
+            root.join(CONFIG),
+            say(CONFIG_TEMPLATE, templates_en::CONFIG),
+        ),
         (root.join(".gitignore"), GITIGNORE),
         (
             root.join("orchestrator").join(department::RULES),
-            ORCHESTRATOR_RULES,
+            say(ORCHESTRATOR_RULES, templates_en::ORCHESTRATOR_RULES),
         ),
-        (general.join(department::FILE), GENERAL),
-        (general.join(department::RULES), GENERAL_RULES),
-        (general.join("memory").join("notes.md"), NOTES),
+        (
+            general.join(department::FILE),
+            say(GENERAL, templates_en::GENERAL),
+        ),
+        (
+            general.join(department::RULES),
+            say(GENERAL_RULES, templates_en::GENERAL_RULES),
+        ),
+        (
+            general.join("memory").join("notes.md"),
+            say(NOTES, templates_en::NOTES),
+        ),
     ];
     for (path, text) in &files {
         write_new(path, text)?;
@@ -842,12 +855,22 @@ pub fn init(root: &Path) -> Result<()> {
     if git_ready {
         commit(root, &[Path::new(".")], "agentsflow home")?;
     } else {
-        println!("git не найден: история правил вестись не будет");
+        println!(
+            "{}",
+            sayf!(
+                "git не найден: история правил вестись не будет",
+                "git was not found: the history of rules will not be kept"
+            )
+        );
     }
     println!(
-        "{}\nзапустите: agentsflow serve --home {}",
-        root.display(),
-        root.display()
+        "{}",
+        sayf!(
+            "{}\nзапустите: agentsflow serve --home {}",
+            "{}\nstart it with: agentsflow serve --home {}",
+            root.display(),
+            root.display()
+        )
     );
     Ok(())
 }
@@ -859,11 +882,15 @@ pub fn init(root: &Path) -> Result<()> {
 /// the owner wrote it, and commits the change.
 pub fn set_month_limit(root: &Path, id: &str, usd: f64) -> Result<()> {
     if !department::valid_id(id) {
-        bail!("недопустимый id отдела");
+        bail!(
+            "{}",
+            sayf!("недопустимый id отдела", "invalid department id")
+        );
     }
     let dir = root.join("departments").join(id);
     let path = dir.join(department::FILE);
-    let text = std::fs::read_to_string(&path).with_context(|| format!("нет отдела {id}"))?;
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| sayf!("нет отдела {id}", "there is no department {id}"))?;
     let line = format!("month_usd = {usd:.2}");
     let mut out = Vec::new();
     let mut section = String::new();
@@ -894,7 +921,8 @@ pub fn set_month_limit(root: &Path, id: &str, usd: f64) -> Result<()> {
     }
     let mut updated = out.join("\n");
     updated.push('\n');
-    Department::parse(&updated, &dir).context("лимит не записан")?;
+    Department::parse(&updated, &dir)
+        .context(say("лимит не записан", "the limit was not saved"))?;
     std::fs::write(&path, updated)?;
     if let Err(error) = commit(
         root,
@@ -922,7 +950,7 @@ pub fn create_department(
         agentsflow_events::Risk::Internal => "internal",
         agentsflow_events::Risk::External => "external",
     };
-    let body = GENERAL
+    let body = say(GENERAL, templates_en::GENERAL)
         .split_once("\n[limits]")
         .map(|(_, rest)| format!("\n[limits]{rest}"))
         .expect("template has limits");
@@ -933,10 +961,11 @@ pub fn create_department(
         quote(&proposal.description),
     );
     let rules = if proposal.rules.trim().is_empty() {
-        format!(
+        sayf!(
             "# Правила отдела «{}»\n\n{}",
+            "# Rules of the department “{}”\n\n{}",
             proposal.title.trim(),
-            GENERAL_RULES
+            say(GENERAL_RULES, templates_en::GENERAL_RULES)
                 .split_once('\n')
                 .map_or("", |(_, rest)| rest)
                 .trim_start()
@@ -947,7 +976,10 @@ pub fn create_department(
     let created = (|| -> Result<()> {
         write_new(&dir.join(department::FILE), &text)?;
         write_new(&dir.join(department::RULES), &rules)?;
-        write_new(&dir.join("memory").join("notes.md"), NOTES)?;
+        write_new(
+            &dir.join("memory").join("notes.md"),
+            say(NOTES, templates_en::NOTES),
+        )?;
         Department::load(&dir)?;
         Ok(())
     })();
@@ -967,9 +999,13 @@ pub fn create_department(
 
 pub fn print_check(home: &Home) {
     println!(
-        "дом: {} · одновременно запусков: {}",
-        home.root.display(),
-        home.config.max_parallel_runs
+        "{}",
+        sayf!(
+            "дом: {} · одновременно запусков: {}",
+            "home: {} · parallel runs: {}",
+            home.root.display(),
+            home.config.max_parallel_runs
+        )
     );
     if let Some(url) = home
         .config
@@ -979,25 +1015,56 @@ pub fn print_check(home: &Home) {
         .filter(|url| *url != crate::proxy::OFF)
     {
         let config = &home.config.proxy;
-        let on = |flag: bool| if flag { "да" } else { "нет" };
+        let on = |flag: bool| {
+            if flag {
+                say("да", "on")
+            } else {
+                say("нет", "off")
+            }
+        };
         println!(
-            "прокси: {} · Telegram: {} · GitHub: {} · агенты: {}",
-            crate::proxy::masked(url),
-            on(config.telegram),
-            on(config.github),
-            on(config.agents)
+            "{}",
+            sayf!(
+                "прокси: {} · Telegram: {} · GitHub: {} · агенты: {}",
+                "proxy: {} · Telegram: {} · GitHub: {} · agents: {}",
+                crate::proxy::masked(url),
+                on(config.telegram),
+                on(config.github),
+                on(config.agents)
+            )
         );
     }
     for dept in home.departments.values() {
         match &dept.proxy {
-            Some(crate::proxy::Override::Off) => println!("прокси отдела {}: выключен", dept.id),
+            Some(crate::proxy::Override::Off) => println!(
+                "{}",
+                sayf!(
+                    "прокси отдела {}: выключен",
+                    "proxy of department {}: off",
+                    dept.id
+                )
+            ),
             Some(crate::proxy::Override::Url(url)) => {
-                println!("прокси отдела {}: {}", dept.id, crate::proxy::masked(url))
+                println!(
+                    "{}",
+                    sayf!(
+                        "прокси отдела {}: {}",
+                        "proxy of department {}: {}",
+                        dept.id,
+                        crate::proxy::masked(url)
+                    )
+                )
             }
             None => {}
         }
     }
-    println!("отдел\tагенты\tлимит задачи\tлимит месяца\tпараллельно");
+    println!(
+        "{}",
+        sayf!(
+            "отдел\tагенты\tлимит задачи\tлимит месяца\tпараллельно",
+            "department\tagents\ttask limit\tmonth limit\tparallel"
+        )
+    );
     for dept in home.departments.values() {
         let agents = dept
             .team
@@ -1034,7 +1101,13 @@ pub fn print_check(home: &Home) {
         );
     }
     if !home.config.notify.is_empty() {
-        println!("уведомления наружу\tформат\tсобытия\tотделы");
+        println!(
+            "{}",
+            sayf!(
+                "уведомления наружу\tформат\tсобытия\tотделы",
+                "outbound notifications\tformat\tevents\tdepartments"
+            )
+        );
         for destination in &home.config.notify {
             println!(
                 "{}\t{}\t{}\t{}",
@@ -1044,7 +1117,7 @@ pub fn print_check(home: &Home) {
                 destination.format,
                 destination.events.join(","),
                 if destination.departments.is_empty() {
-                    "все".to_owned()
+                    say("все", "all").to_owned()
                 } else {
                     destination.departments.join(",")
                 }

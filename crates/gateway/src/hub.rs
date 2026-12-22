@@ -1,3 +1,4 @@
+use crate::i18n::sayf;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
@@ -260,8 +261,9 @@ fn now_ms() -> u64 {
 /// One log line per state change of a department task, for journalctl.
 fn log_transition(task: &TaskSnapshot, work: &WorkInfo, was: WorkState) {
     let state = |s: WorkState| format!("{s:?}").to_lowercase();
-    let mut line = format!(
+    let mut line = sayf!(
         "задача {} [{}] {} → {} «{}»",
+        "task {} [{}] {} → {} “{}”",
         task.id,
         work.department,
         state(was),
@@ -353,13 +355,18 @@ fn persist_task(data: &Data, task: &TaskSnapshot) -> Result<(), TaskError> {
         store_task(&mut tasks, task);
         if let Err(error) = write_board(path, &tasks, true) {
             crate::server_diag!("board save failed: {error}");
-            return Err(TaskError::Invalid(TASK_SAVE_ERROR));
+            return Err(TaskError::Invalid(task_save_error()));
         }
     }
     Ok(())
 }
 
-pub(crate) const TASK_SAVE_ERROR: &str = "Не удалось сохранить задачу. Проверьте диск.";
+pub(crate) fn task_save_error() -> &'static str {
+    crate::i18n::say(
+        "Не удалось сохранить задачу. Проверьте диск.",
+        "Could not save the task. Check the disk.",
+    )
+}
 fn store_task(tasks: &mut Vec<TaskSnapshot>, task: &TaskSnapshot) {
     if let Some(existing) = tasks.iter_mut().find(|item| item.id == task.id) {
         *existing = task.clone();

@@ -3,6 +3,7 @@
 //! `.agentsflow/schedules.json`, so a restart neither repeats nor loses one:
 //! a firing missed while the server was down happens once on start.
 
+use crate::i18n::{say, sayf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -33,7 +34,12 @@ fn field(text: &str, min: u32, max: u32, names: &[&str]) -> Result<u64> {
         part.parse::<u32>()
             .ok()
             .filter(|n| (min..=max).contains(n))
-            .with_context(|| format!("{part:?} вне {min}..{max}"))
+            .with_context(|| {
+                sayf!(
+                    "{part:?} вне {min}..{max}",
+                    "{part:?} is outside {min}..{max}"
+                )
+            })
     };
     let mut mask = 0u64;
     for item in text.split(',') {
@@ -43,7 +49,7 @@ fn field(text: &str, min: u32, max: u32, names: &[&str]) -> Result<u64> {
                 step.parse::<u32>()
                     .ok()
                     .filter(|s| *s > 0)
-                    .with_context(|| format!("неверный шаг {step:?}"))?,
+                    .with_context(|| sayf!("неверный шаг {step:?}", "invalid step {step:?}"))?,
             ),
             None => (item, 1),
         };
@@ -56,7 +62,13 @@ fn field(text: &str, min: u32, max: u32, names: &[&str]) -> Result<u64> {
             (start, if item.contains('/') { max } else { start })
         };
         if from > to {
-            bail!("диапазон {range:?} задом наперёд");
+            bail!(
+                "{}",
+                sayf!(
+                    "диапазон {range:?} задом наперёд",
+                    "range {range:?} is reversed"
+                )
+            );
         }
         let mut n = from;
         while n <= to {
@@ -78,7 +90,13 @@ impl Cron {
         };
         let fields: Vec<&str> = text.split_whitespace().collect();
         let [minute, hour, day, month, weekday] = fields[..] else {
-            bail!("cron из пяти полей: минута час день месяц день-недели");
+            bail!(
+                "{}",
+                sayf!(
+                    "cron из пяти полей: минута час день месяц день-недели",
+                    "cron needs five fields: minute hour day month weekday"
+                )
+            );
         };
         let mut weekdays = field(weekday, 0, 7, &WEEKDAYS)?;
         // 7 is Sunday too.
@@ -157,13 +175,28 @@ pub fn parse_offset(text: &str) -> Result<i32> {
     let (sign, rest) = match text.as_bytes().first() {
         Some(b'+') => (1, &text[1..]),
         Some(b'-') => (-1, &text[1..]),
-        _ => bail!("смещение вида +05:00"),
+        _ => bail!(
+            "{}",
+            sayf!("смещение вида +05:00", "expected an offset like +05:00")
+        ),
     };
     let (hours, minutes) = rest.split_once(':').unwrap_or((rest, "0"));
-    let hours: i32 = hours.parse().context("смещение вида +05:00")?;
-    let minutes: i32 = minutes.parse().context("смещение вида +05:00")?;
+    let hours: i32 = hours.parse().context(say(
+        "смещение вида +05:00",
+        "expected an offset like +05:00",
+    ))?;
+    let minutes: i32 = minutes.parse().context(say(
+        "смещение вида +05:00",
+        "expected an offset like +05:00",
+    ))?;
     if !(0..=14).contains(&hours) || !(0..60).contains(&minutes) {
-        bail!("смещение вне -14:00..+14:00");
+        bail!(
+            "{}",
+            sayf!(
+                "смещение вне -14:00..+14:00",
+                "offset is outside -14:00..+14:00"
+            )
+        );
     }
     Ok(sign * (hours * 60 + minutes))
 }

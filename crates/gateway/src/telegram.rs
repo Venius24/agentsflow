@@ -863,7 +863,10 @@ impl Bridge {
                         self.notice_sent(id.clone());
                     }
                 }
-                let limit = from.as_str() == crate::runs::NOTICE_FROM && subject.contains("лимит");
+                let limit = from.as_str() == crate::runs::NOTICE_FROM
+                    && [" limit ", "лимит"]
+                        .iter()
+                        .any(|word| subject.contains(word));
                 // The orchestrator talks to the owner: its words are the
                 // message itself, not a preview of a letter to open.
                 let direct = from.as_str() == crate::orchestrator::FROM;
@@ -882,6 +885,7 @@ impl Bridge {
                     let mut rows = Vec::new();
                     let result_of = subject
                         .strip_prefix(crate::orchestrator::RESULT_SUBJECT)
+                        .or_else(|| subject.strip_prefix(crate::orchestrator::RESULT_SUBJECT_EN))
                         .and_then(|rest| rest.split(':').next());
                     if let Some(row) = result_of.and_then(|id| self.file_row(id, lang)) {
                         rows.push(row);
@@ -2391,7 +2395,7 @@ impl Bridge {
                         .to_owned(),
                         Err(error) => {
                             self.retry_update = self.update_key.is_some()
-                                && error == crate::orchestrator::INBOX_SAVE_ERROR;
+                                && error == crate::orchestrator::inbox_save_error();
                             if self.retry_update {
                                 crate::server_diag!("telegram: повторим сохранение задания");
                                 return;

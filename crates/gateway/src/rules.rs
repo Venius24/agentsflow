@@ -4,6 +4,7 @@
 //! with the owner's approval, as its own commit, so it can be reverted.
 
 use crate::home::{self, Home};
+use crate::i18n::{say, sayf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ fn target_dir(home: &Home, target: &str) -> Result<PathBuf> {
     home.departments
         .get(target)
         .map(|dept| dept.dir.clone())
-        .with_context(|| format!("нет отдела {target}"))
+        .with_context(|| sayf!("нет отдела {target}", "there is no department {target}"))
 }
 
 fn proposals_dir(dir: &Path) -> PathBuf {
@@ -130,7 +131,14 @@ pub fn harvest(
             .append(true)
             .open(memory.join("notes.md"))?;
         let date = today(offset_minutes);
-        write!(file, "\n## {date} · задача {task}\n\n{notes}\n")?;
+        write!(
+            file,
+            "{}",
+            sayf!(
+                "\n## {date} · задача {task}\n\n{notes}\n",
+                "\n## {date} · task {task}\n\n{notes}\n"
+            )
+        )?;
         noted = true;
     }
     let proposal = match take(&run_dir.join(RULE_FILE)) {
@@ -184,7 +192,7 @@ fn write_proposal(target: &str, dir: &Path, base: &str, text: &str) -> Result<Pr
 pub fn propose(home: &Home, target: &str, text: &str) -> Result<Proposal> {
     let text = text.trim();
     if text.is_empty() {
-        bail!("пустое правило");
+        bail!("{}", sayf!("пустое правило", "empty rule"));
     }
     let dir = target_dir(home, target)?;
     let base = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
@@ -201,11 +209,17 @@ fn valid_proposal_id(id: &str) -> bool {
 
 fn proposal_path(home: &Home, target: &str, id: &str) -> Result<PathBuf> {
     if !valid_proposal_id(id) {
-        bail!("недопустимый id предложения");
+        bail!(
+            "{}",
+            sayf!("недопустимый id предложения", "invalid proposal id")
+        );
     }
     let path = proposals_dir(&target_dir(home, target)?).join(format!("{id}.md"));
     if !path.is_file() {
-        bail!("предложения уже нет");
+        bail!(
+            "{}",
+            sayf!("предложения уже нет", "the proposal no longer exists")
+        );
     }
     Ok(path)
 }
@@ -250,13 +264,22 @@ pub fn approve(home: &Home, target: &str, id: &str) -> Result<RuleCommit> {
             .departments
             .get(target)
             .and_then(|dept| dept.repos.first())
-            .with_context(|| format!("у отдела {target} нет репозитория"))?;
+            .with_context(|| {
+                sayf!(
+                    "у отдела {target} нет репозитория",
+                    "department {target} has no repository"
+                )
+            })?;
         let file = crate::projectmem::share(repo, id, &text)?;
         std::fs::remove_file(&path)?;
         return Ok(RuleCommit {
             target: target.to_owned(),
             commit: String::new(),
-            subject: format!("в память проекта: {}", file.display()),
+            subject: sayf!(
+                "в память проекта: {}",
+                "to project memory: {}",
+                file.display()
+            ),
             date: today(home.config.offset_minutes()),
         });
     }
@@ -267,7 +290,11 @@ pub fn approve(home: &Home, target: &str, id: &str) -> Result<RuleCommit> {
         current.push('\n');
     }
     let date = today(home.config.offset_minutes());
-    current.push_str(&format!("\n## Правило от {date}\n\n{}\n", text.trim()));
+    current.push_str(&sayf!(
+        "\n## Правило от {date}\n\n{}\n",
+        "\n## Rule of {date}\n\n{}\n",
+        text.trim()
+    ));
     std::fs::write(&rules, current)?;
     let subject = format!("rule({target}): {}", first_line(&text, 60));
     if let Err(error) = home::commit(&home.root, &[&rules], &subject) {
@@ -406,15 +433,21 @@ pub fn recent(home: &Home, limit: usize) -> Vec<RuleCommit> {
 /// Reverts a rule commit. Only commits made by [`approve`] qualify.
 pub fn revert(home: &Home, commit: &str) -> Result<RuleCommit> {
     if commit.len() < 7 || commit.len() > 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("недопустимый коммит");
+        bail!("{}", sayf!("недопустимый коммит", "invalid commit"));
     }
     let found = recent(home, 200)
         .into_iter()
         .find(|rule| rule.commit.starts_with(commit) || commit.starts_with(rule.commit.as_str()))
-        .context("это не действующее правило")?;
+        .context(say(
+            "это не действующее правило",
+            "this is not an active rule",
+        ))?;
     if let Err(error) = git(&home.root, &["revert", "--no-edit", &found.commit]) {
         let _ = git(&home.root, &["revert", "--abort"]);
-        return Err(error.context("правило не отменилось: AGENTS.md меняли руками"));
+        return Err(error.context(say(
+            "правило не отменилось: AGENTS.md меняли руками",
+            "the rule was not reverted: AGENTS.md was edited by hand",
+        )));
     }
     Ok(found)
 }

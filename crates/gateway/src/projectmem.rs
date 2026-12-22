@@ -4,6 +4,7 @@
 //! only: the bot keeps its own memory next to it (`bot-memory/`), and a fact
 //! reaches the owner's memory only when the owner approves it.
 
+use crate::i18n::{say, sayf};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -93,7 +94,10 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }
-    let out = command.args(args).output().context("git не запустился")?;
+    let out = command
+        .args(args)
+        .output()
+        .context(say("git не запустился", "git did not start"))?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -133,7 +137,7 @@ pub fn describe(repo: &Path) -> String {
             return line.chars().take(120).collect();
         }
     }
-    "без описания".into()
+    say("без описания", "no description").into()
 }
 
 /// Claude Code names a project folder by its path with every character that
@@ -239,37 +243,38 @@ pub fn brief(project: &RunProject, run_dir: &Path) -> String {
     let Some(main) = repos.first() else {
         return String::new();
     };
-    let mut out = String::from("\n# Проект\n\n");
+    let mut out = String::from(say("\n# Проект\n\n", "\n# Project\n\n"));
     match &project.worktree {
-        Some(worktree) => out.push_str(&format!(
-            "- Репозиторий задачи — `{main}`. Работай в его отдельной копии `{wt}` (локальный клон, ветка `{branch}`): там правь код и коммить в эту ветку. Ветку бот сам заберёт в `{main}` после запуска. Исходную папку `{main}` не трогай, не пушь и не открывай PR. Прочитай CLAUDE.md, AGENTS.md и HANDOFF копии, прежде чем действовать. Исполнитель Codex стартует в рабочей папке задачи: код лежит в её `repo/`.\n",
+        Some(worktree) => out.push_str(&sayf!(
+            "- Репозиторий задачи — `{main}`. Работай в его отдельной копии `{wt}` (локальный клон, ветка `{branch}`): там правь код и коммить в эту ветку. Ветку бот сам заберёт в `{main}` после запуска. Исходную папку `{main}` не трогай, не пушь и не открывай PR. Прочитай CLAUDE.md, AGENTS.md и HANDOFF копии, прежде чем действовать. Исполнитель Codex стартует в рабочей папке задачи: код лежит в её `repo/`.\n", "- The repository of the task is `{main}`. Work in its separate copy `{wt}` (a local clone, branch `{branch}`): change the code there and commit to that branch. The bot takes the branch into `{main}` after the run. Do not touch the original folder `{main}`, do not push and do not open a PR. Read the CLAUDE.md, AGENTS.md and HANDOFF of the copy before you act. A Codex doer starts in the task's working folder: the code is in its `repo/`.\n",
             main = main.display(),
             wt = worktree.display(),
             branch = project.branch,
         )),
-        None => out.push_str(&format!(
-            "- Ты работаешь в репозитории хозяина `{}`, это текущая папка. Его CLAUDE.md, HANDOFF и код — твоя база знаний: прочитай, что там сказано про задачу, прежде чем действовать.\n",
+        None => out.push_str(&sayf!(
+            "- Ты работаешь в репозитории хозяина `{}`, это текущая папка. Его CLAUDE.md, HANDOFF и код — твоя база знаний: прочитай, что там сказано про задачу, прежде чем действовать.\n", "- You work in the owner's repository `{}`, it is the current folder. Its CLAUDE.md, HANDOFF and code are your knowledge base: read what they say about the task before you act.\n",
             main.display()
         )),
     }
     for repo in &repos[1..] {
-        out.push_str(&format!(
+        out.push_str(&sayf!(
             "- Ещё репозиторий: `{}` (его скиллы тоже твои).\n",
+            "- One more repository: `{}` (its skills are yours too).\n",
             repo.display()
         ));
     }
-    out.push_str(&format!(
-        "- Рабочая папка задачи — `{}`. Всё, что в этом брифе названо «в рабочей папке» (result.md, questions.md, request.md, memory.md, artifacts/), клади туда по полному пути, а не в репозиторий.\n",
+    out.push_str(&sayf!(
+        "- Рабочая папка задачи — `{}`. Всё, что в этом брифе названо «в рабочей папке» (result.md, questions.md, request.md, memory.md, artifacts/), клади туда по полному пути, а не в репозиторий.\n", "- The task's working folder is `{}`. Everything this brief places “in the working folder” (result.md, questions.md, request.md, memory.md, artifacts/) goes there by its full path, not into the repository.\n",
         run_dir.display()
     ));
     if project.worktree.is_none() {
         out.push_str(
-            "- Код продукта не меняй, не коммить и не переключай ветки: это рабочая копия хозяина. Разовые скрипты пиши в `scratch/` репозитория, если она там есть, иначе в рабочую папку задачи. Запись в живые системы: сначала прогон без записи, копия старых значений, потом запись.\n",
+            say("- Код продукта не меняй, не коммить и не переключай ветки: это рабочая копия хозяина. Разовые скрипты пиши в `scratch/` репозитория, если она там есть, иначе в рабочую папку задачи. Запись в живые системы: сначала прогон без записи, копия старых значений, потом запись.\n", "- Do not change product code, do not commit and do not switch branches: this is the owner's working copy. Put one-off scripts into the repository's `scratch/` if it exists, otherwise into the task's working folder. Writing to live systems: first a dry run, then a copy of the old values, then the write.\n"),
         );
     }
     if let Some(owner) = owner_memory(main) {
-        out.push_str(&format!(
-            "\n## Память хозяина по проекту\n\nПапка `{}`: читай файлы оттуда, когда они касаются задачи. Писать туда нельзя.\n",
+        out.push_str(&sayf!(
+            "\n## Память хозяина по проекту\n\nПапка `{}`: читай файлы оттуда, когда они касаются задачи. Писать туда нельзя.\n", "\n## The owner's project memory\n\nFolder `{}`: read files from it when they concern the task. You may not write there.\n",
             owner.display()
         ));
         let index = std::fs::read_to_string(owner.join("MEMORY.md")).unwrap_or_default();
@@ -278,10 +283,10 @@ pub fn brief(project: &RunProject, run_dir: &Path) -> String {
         }
     }
     if let Some(bot) = bot_memory(main) {
-        out.push_str(&format!(
+        out.push_str(&sayf!(
             "\n## Память бота по проекту\n\nПапка `{dir}`, общая для отделов бота. Устроена как память хозяина: один факт в файле `<имя>.md` с первой строкой-заголовком, оглавление в `{dir}/MEMORY.md` (строка на файл: `- [Название](файл.md) — суть`).\n\
              - В конце работы обнови её сам: узнал новое — новый файл и строка в оглавлении; уточнилось — поправь существующий файл; оказалось неверным или устарело — удали файл и строку. Не дублируй то, что уже есть в памяти хозяина или в документах репозитория.\n\
-             - Факт стоит знать и самому хозяину в его сессиях — опиши его коротко в {share} в рабочей папке. Хозяин решит, переносить ли его в свою память.\n",
+             - Факт стоит знать и самому хозяину в его сессиях — опиши его коротко в {share} в рабочей папке. Хозяин решит, переносить ли его в свою память.\n", "\n## The bot's project memory\n\nFolder `{dir}`, shared by the bot's departments. It is laid out like the owner's memory: one fact per file `<name>.md` with a title in the first line, and a table of contents in `{dir}/MEMORY.md` (one line per file: `- [Title](file.md) — gist`).\n- Update it yourself at the end of the work: something new gets a new file and a line in the contents; something refined gets the existing file corrected; something wrong or outdated gets its file and line deleted. Do not repeat what the owner's memory or the repository documents already hold.\n- If the owner should know a fact in their own sessions too, describe it briefly in {share} in the working folder. The owner decides whether to move it into their memory.\n",
             dir = bot.display(),
             share = SHARE_FILE,
         ));
@@ -309,14 +314,17 @@ pub fn add_dirs(repos: &[PathBuf], run_dir: &Path) -> Vec<PathBuf> {
 /// Writes an approved fact into the owner's memory of the project and adds
 /// it to the index. Returns the file written.
 pub fn share(repo: &Path, id: &str, text: &str) -> Result<PathBuf> {
-    let dir = owner_memory(repo).context("нет папки памяти хозяина")?;
+    let dir = owner_memory(repo).context(say(
+        "нет папки памяти хозяина",
+        "the owner's memory folder does not exist",
+    ))?;
     share_into(&dir, id, text)
 }
 
 fn share_into(dir: &Path, id: &str, text: &str) -> Result<PathBuf> {
     let text = text.trim();
     if text.is_empty() {
-        bail!("пустой факт");
+        bail!("{}", sayf!("пустой факт", "empty fact"));
     }
     std::fs::create_dir_all(dir)?;
     let name = format!("bot-{id}.md");
@@ -340,7 +348,10 @@ fn share_into(dir: &Path, id: &str, text: &str) -> Result<PathBuf> {
     if !current.is_empty() && !current.ends_with('\n') {
         current.push('\n');
     }
-    current.push_str(&format!("- [{title}]({name}) — от бота agentsflow\n"));
+    current.push_str(&sayf!(
+        "- [{title}]({name}) — от бота agentsflow\n",
+        "- [{title}]({name}) — from the agentsflow bot\n"
+    ));
     std::fs::write(&index, current)?;
     Ok(file)
 }

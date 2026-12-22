@@ -108,7 +108,7 @@ jobs:
           exe=agentsflow
           [ "$ARCHIVE" = zip ] && exe=agentsflow.exe
           cp "target/$TARGET/release/$exe" "dist/$name/"
-          cp LICENSE README.md README.en.md "dist/$name/"
+          cp LICENSE README.md README.ru.md "dist/$name/"
           printf '%s\n' "$VERSION" > "dist/$name/VERSION"
           cd dist
           if [ "$ARCHIVE" = zip ]; then
