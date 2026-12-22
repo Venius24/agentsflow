@@ -1287,6 +1287,10 @@ async fn run_session(
 mod tests {
     use super::*;
 
+    /// The server log is one per process, and a session opens and closes it:
+    /// tests that run a whole session take turns.
+    static SESSION_LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     async fn project_request(
         port: u16,
         token: &str,
@@ -1321,6 +1325,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_switch_preserves_port_token_and_separates_history() {
+        let _log = SESSION_LOG.lock().await;
         LocalSet::new()
             .run_until(async {
                 let root =
@@ -1412,6 +1417,7 @@ mod tests {
     /// the host and never the URL, and an event of the hub reaches the hook.
     #[tokio::test]
     async fn serve_notifies_and_state_shows_hosts_not_urls() {
+        let _log = SESSION_LOG.lock().await;
         LocalSet::new()
             .run_until(async {
                 let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2726,6 +2732,7 @@ mod tests {
 
     #[tokio::test]
     async fn alive_answers_without_a_token_and_says_nothing_else() {
+        let _log = SESSION_LOG.lock().await;
         LocalSet::new()
             .run_until(async {
                 let root =
